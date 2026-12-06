@@ -1,0 +1,12 @@
+# 扫雷自动化与 winmine 大棋盘补丁
+# 目标环境：Windows x64，CPython 3.12
+# cv_autosweeper 识别与求解
+numpy
+
+# winmine_patch 反汇编补丁
+capstone
+pefile
+
+# ref/ 原始参考脚本（可选）
+pywin32
+pillow

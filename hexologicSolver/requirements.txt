@@ -1,0 +1,8 @@
+# Hexologic 截图识别与整数规划求解
+# 目标环境：CPython 3.12
+numpy
+opencv-python
+pillow
+cvxpy
+# cvxpy 的 HIGHS 后端；未装时 solver.py 会回退到其它可用求解器
+highspy
