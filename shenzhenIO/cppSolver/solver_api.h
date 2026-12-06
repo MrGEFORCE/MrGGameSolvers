@@ -1,0 +1,124 @@
+#ifndef SHENZHEN_SOLVER_API_H
+#define SHENZHEN_SOLVER_API_H
+
+#include <stdint.h>
+
+#ifdef _WIN32
+#ifdef SHENZHEN_SOLVER_EXPORTS
+#define SHENZHEN_API __declspec(dllexport)
+#else
+#define SHENZHEN_API __declspec(dllimport)
+#endif
+#define SHENZHEN_CALL __cdecl
+#else
+#define SHENZHEN_API
+#define SHENZHEN_CALL
+#endif
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+enum ShenzhenStatus {
+    SHENZHEN_SOLVED = 0,
+    SHENZHEN_NO_SOLUTION = 1,
+    SHENZHEN_TIMED_OUT = 2,
+    SHENZHEN_CANCELLED = 3,
+    SHENZHEN_INVALID_INPUT = 4,
+    SHENZHEN_ERROR = 5,
+    SHENZHEN_MEMORY_LIMIT = 6
+};
+
+typedef int (SHENZHEN_CALL *ShenzhenCancel)(void* context);
+
+typedef struct ShenzhenResult {
+    char* text;
+    double elapsed_ms;
+} ShenzhenResult;
+
+typedef struct ShenzhenMetrics {
+    uint64_t hash_entries;
+    uint64_t peak_memory_bytes;
+    uint64_t memory_budget_bytes;
+    uint32_t max_depth;
+    uint32_t workers;
+} ShenzhenMetrics;
+
+typedef struct ShenzhenPlanMetrics {
+    double first_solution_ms;
+    double refinement_ms;
+    uint32_t saved_moves;
+} ShenzhenPlanMetrics;
+
+typedef struct ShenzhenSearchDetails {
+    uint64_t first_peak_memory_bytes;
+    uint64_t refinement_peak_memory_bytes;
+    uint32_t refinement_max_depth;
+    uint32_t refinement_solutions;
+} ShenzhenSearchDetails;
+
+typedef struct ShenzhenFoundSolution {
+    uint64_t hash_entries;
+    uint64_t peak_memory_bytes;
+    double elapsed_ms;
+    uint32_t steps;
+} ShenzhenFoundSolution;
+
+enum ShenzhenExhaustedPhase {
+    SHENZHEN_EXHAUSTED_NONE = 0,
+    SHENZHEN_EXHAUSTED_FIRST = 1,
+    SHENZHEN_EXHAUSTED_REFINEMENT = 2
+};
+
+typedef struct ShenzhenSearchTrace {
+    ShenzhenFoundSolution* solutions;
+    uint32_t count;
+    uint32_t exhausted_phase;
+} ShenzhenSearchTrace;
+
+/* board is the NUL-terminated input.txt text. Zero timeout disables the deadline.
+ * cancel may be NULL. A nonzero callback result interrupts the search.
+ * elapsed_ms measures the search. Read text according to the returned status
+ * and release any non-NULL result text with shenzhen_free. */
+SHENZHEN_API int SHENZHEN_CALL shenzhen_solve(
+    const char* board, uint32_t timeout_ms, ShenzhenCancel cancel,
+    void* context, ShenzhenResult* result);
+/* Metrics describe this search. Memory is peak committed memory of the solver process.
+ * The caller owns the optional metrics structure. */
+SHENZHEN_API int SHENZHEN_CALL shenzhen_solve_with_metrics(
+    const char* board, uint32_t timeout_ms, ShenzhenCancel cancel,
+    void* context, ShenzhenResult* result, ShenzhenMetrics* metrics);
+/* Both metrics outputs are optional. A duration of -1 indicates that its
+ * phase did not produce a first solution or did not run, respectively.
+ * refinement_ms includes unsuccessful attempts. saved_moves compares the
+ * returned solution to the first solution. The total deadline covers both phases. */
+SHENZHEN_API int SHENZHEN_CALL shenzhen_solve_with_plan_metrics(
+    const char* board, uint32_t timeout_ms, ShenzhenCancel cancel,
+    void* context, ShenzhenResult* result, ShenzhenMetrics* metrics,
+    ShenzhenPlanMetrics* plan_metrics);
+/* Memory readings are process high-water marks at the end of each phase.
+ * refinement_solutions counts complete paths that improved the best known
+ * route. Details are optional and refinement fields apply only if it ran. */
+SHENZHEN_API int SHENZHEN_CALL shenzhen_solve_with_search_details(
+    const char* board, uint32_t timeout_ms, ShenzhenCancel cancel,
+    void* context, ShenzhenResult* result, ShenzhenMetrics* metrics,
+    ShenzhenPlanMetrics* plan_metrics, ShenzhenSearchDetails* details);
+/* refinement_hash_entries is the final size of the shared refinement table. */
+SHENZHEN_API int SHENZHEN_CALL shenzhen_solve_with_refinement_hash(
+    const char* board, uint32_t timeout_ms, ShenzhenCancel cancel,
+    void* context, ShenzhenResult* result, ShenzhenMetrics* metrics,
+    ShenzhenPlanMetrics* plan_metrics, ShenzhenSearchDetails* details,
+    uint64_t* refinement_hash_entries);
+/* Entries follow discovery order and each improves on the previous route.
+ * Hash entries accumulate across searches. Free trace->solutions with shenzhen_free. */
+SHENZHEN_API int SHENZHEN_CALL shenzhen_solve_with_trace(
+    const char* board, uint32_t timeout_ms, ShenzhenCancel cancel,
+    void* context, ShenzhenResult* result, ShenzhenMetrics* metrics,
+    ShenzhenPlanMetrics* plan_metrics, ShenzhenSearchDetails* details,
+    uint64_t* refinement_hash_entries, ShenzhenSearchTrace* trace);
+SHENZHEN_API void SHENZHEN_CALL shenzhen_free(char* text);
+
+#ifdef __cplusplus
+}
+#endif
+#endif

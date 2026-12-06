@@ -1,0 +1,6 @@
+8 5
+b4 r6 r9 bai g2 zh r5 r3
+b7 hua fa zh b6 g7 fa r7
+r1 zh g4 r8 g5 b8 bai g6
+zh fa g3 b5 r2 fa b9 r4
+--- bai g9 g8 bai b3 --- ---

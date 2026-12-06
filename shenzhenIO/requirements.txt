@@ -1,0 +1,6 @@
+# Verified with 64-bit CPython 3.12.3 on Windows.
+PySide6==6.11.1
+opencv-python==4.10.0.84
+numpy==1.26.4
+mss==10.1.0
+pywin32==306

@@ -1,0 +1,23 @@
+# 深圳纸牌助手交接
+
+这是 Windows 上的 SHENZHEN I/O 纸牌求解器和桌面助手。把本目录作为独立项目根目录运行，避免与并列项目同名的 `cv`、`storage`、`dashboard` 模块混用。阅读 [运行与搬迁指南](README.md)、[求解器与数据口径](docs/solver.md) 和 [带证据的实验沿革](docs/experiments.md) 就能继续工作。
+
+## 代码入口
+
+- `gui.py` → `gui_app/window.py` → `gui_app/play_session.py` 是实际游玩入口。`cv/autoplay.py` 管识别、鼠标输入与状态转移。
+- `cppSolver/solver.cpp` 是规则、动作和 C ABI 入口。首解走 `compact_search.inc`，加时走 `short_route_search.inc`。`solver_dll.py` 是 ctypes 与进程隔离层。默认 Release 产物统一在 `cppSolver/build/`。
+- `storage/timing_history.py` 和 `storage/route_history.py` 读写本地历史库。数据路径由 `storage/data_paths.py` 统一定义，默认 `.local-data/`，可用 `SHENZHEN_DATA_DIR` 指向外部目录。`dashboard/__main__.py` 和 `template.html` 展示数据。Python 后端变更后需要重启看板服务，刷新可读取新的数据库写入。
+- `cppSolver/benchmarks/backtest_history.py` 盘点和回测，`route_research.py` 做可续跑的深搜和逐步评分。根目录的 `run_route_research.cmd` 是 Windows 夜间入口。
+
+## 现行口径
+
+- 优化求解时间时用离线牌面和原生计时，单独记录 Python 启动和操作回放时间。常规任务可以在离线完成。实际鼠标输入只在当次用户要求时运行。
+- 首解默认单线程。达到 10 ms 且队列足够大时使用 `max(1, 逻辑 CPU 数 − 2)` 个线程。首解至少 25 步才触发 500 ms 共享哈希加时。GUI 每局总搜索预算 20 秒，Windows 内存保护为物理内存的四分之一。
+- 用当前已知路线长度剪枝的短路线搜索只有穷尽后才给出最短证明。超时和内存停止下找到的路线仍是候选。首解耗时统计只计有首解时间的胜局。无解、超时和内存上限仍保留原始记录及原因。
+- 修复自动回放时区分两种情况。牌面未变时沿用原路线，确认实际牌面变了才重新求解并计入异常重试。开下一局失败有独立恢复和证据留存。
+
+## 接续研究
+
+- 当前研究方向是扩充已证明的最短路线语料，用 `route_research rank` 看合法候选的排序，再做独立牌局配对。暂存格动作在最初小样本里值得进一步检查。`status` 只看已同步的研究表，看板还会合并 GUI 留存的开局和路线。
+- 改算法后重建 DLL 和 benchmark，用同一批牌面以新求解器版本回测。按时间戳把原始 JSONL、日志和证明留在本地数据目录。需要分享时在 `archives/experiments/` 提交审阅后的报告和对照脚本，更新 [归档索引](archives/README.md)。
+- 最小验证是 `python -m unittest discover`。改规则或搜索时再跑原生文本求解、C++ 路线合法性验证和历史回测。改看板时用同一数据库检查样本和分桶。搬迁后重建 CMake 与虚拟环境，运行数据和档案的迁移见 [搬迁清单](README.md#搬迁清单)。

@@ -17,7 +17,10 @@ import pefile
 ROOT = Path(__file__).resolve().parent
 SRC = ROOT / "winmine.exe"
 DST = ROOT / "winmine_bigbrd.exe"
+# 简体中文 XP 与本机使用过的构建
 EXPECT_MD5 = "16A4FD569A3EB5CEBEB3DA99EF1D17E1"
+# 英文 XP 构建（Internet Archive 下载）；除导入绑定的 DLL 地址外，补丁点字节与上者一致
+ALT_MD5 = "9C45D38B74634C9DED60BEC640C5C3CA"
 
 IB = 0x01000000
 NEW_SEC_RVA = 0x20000          # 绝对地址 0x1020000
@@ -67,8 +70,8 @@ def main():
     if not SRC.exists():
         raise SystemExit(f"缺少 {SRC}")
     actual = md5_of(SRC)
-    if actual != EXPECT_MD5:
-        raise SystemExit(f"版本不匹配: MD5={actual}, 期望 {EXPECT_MD5}")
+    if actual not in (EXPECT_MD5, ALT_MD5):
+        raise SystemExit(f"版本不匹配: MD5={actual}, 期望 {EXPECT_MD5} 或 {ALT_MD5}")
 
     pe = pefile.PE(str(SRC))
     text = next(s for s in pe.sections if s.Name.decode().strip("\x00") == ".text")

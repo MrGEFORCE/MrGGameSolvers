@@ -1,0 +1,4 @@
+__pycache__/
+*.py[cod]
+winmine_patch/winmine.exe
+winmine_patch/winmine_bigbrd.exe
