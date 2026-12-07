@@ -20,7 +20,7 @@ PLAN_METRIC_COLUMNS = (
     ("first_solution_ms", "REAL"), ("refinement_ms", "REAL"), ("saved_moves", "INTEGER"),
     ("first_peak_memory_bytes", "INTEGER"), ("refinement_peak_memory_bytes", "INTEGER"),
     ("refinement_max_depth", "INTEGER"), ("refinement_solutions", "INTEGER"),
-    ("refinement_hash_entries", "INTEGER"),
+    ("refinement_hash_entries", "INTEGER"), ("refinement_cap_ms", "INTEGER"),
 )
 
 
@@ -101,11 +101,22 @@ class History:
             with self.db:
                 columns = {column[1] for column in self.db.execute("PRAGMA table_info(deals)")}
                 for name, sql_type in (("no_solution_reason", "TEXT"), ("selected_steps", "INTEGER"),
+                                       ("wall_ms", "REAL"),
                                        ("opening_board", "TEXT"),
                                        ("opening_solution_json", "TEXT"), ("opening_solution_search", "TEXT"),
+                                       ("opening_optimal_found", "INTEGER"),
                                        *((column, "INTEGER") for column in METRIC_COLUMNS), *PLAN_METRIC_COLUMNS):
                     if name not in columns:
                         self.db.execute(f"ALTER TABLE deals ADD COLUMN {name} {sql_type}")
+                if "opening_optimal_found" not in columns:
+                    self.db.execute("""
+                        UPDATE deals
+                        SET opening_optimal_found = CASE opening_solution_search
+                            WHEN 'exhausted' THEN 1
+                            WHEN 'unfinished' THEN 0
+                            ELSE NULL END
+                        WHERE opening_optimal_found IS NULL AND opening_solution_search IS NOT NULL
+                    """)
                 self.db.execute(f"""
                     CREATE INDEX IF NOT EXISTS deals_won_opening_ms
                     ON deals(opening_ms) WHERE {MEASURED}
@@ -127,21 +138,32 @@ class History:
             outcome, reason = "no_solution", "timeout"
         metrics = entry.get("search_metrics") or {}
         path = entry.get("opening_solution")
+        search = entry.get("opening_solution_search")
+        optimal_found = entry.get("opening_optimal_found")
+        if optimal_found is None:
+            if search == "exhausted":
+                optimal_found = 1
+            elif search == "unfinished":
+                optimal_found = 0
+        else:
+            optimal_found = 1 if optimal_found else 0
         self.db.execute("""
             INSERT OR IGNORE INTO deals
-                (run_id, deal, ended_at, outcome, opening_ms, elapsed_ms, retries,
+                (run_id, deal, ended_at, outcome, opening_ms, elapsed_ms, wall_ms, retries,
                  no_solution_reason, hash_entries, peak_memory_bytes, memory_budget_bytes,
                  max_depth, workers, first_solution_ms, refinement_ms, saved_moves, first_peak_memory_bytes,
                  refinement_peak_memory_bytes, refinement_max_depth, refinement_solutions,
-                 refinement_hash_entries, selected_steps, opening_board, opening_solution_json, opening_solution_search)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                 refinement_hash_entries, refinement_cap_ms, selected_steps, opening_board,
+                 opening_solution_json, opening_solution_search, opening_optimal_found)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         """, (entry["run_id"], entry["deal"], entry["time"], outcome,
               milliseconds(entry.get("opening_ms")), milliseconds(entry.get("elapsed_ms")),
+              milliseconds(entry.get("wall_ms")),
               entry.get("retries", 0), reason, *(metrics.get(column) for column in METRIC_COLUMNS),
               *(milliseconds(metrics.get(column)) if kind == "REAL" else metrics.get(column)
                 for column, kind in PLAN_METRIC_COLUMNS), entry.get("selected_steps"), entry.get("opening_board"),
               json.dumps(path, separators=(",", ":")) if path is not None else None,
-              entry.get("opening_solution_search")))
+              search, optimal_found))
 
     def record(self, entry):
         with self.db:

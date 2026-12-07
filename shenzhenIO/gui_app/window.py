@@ -9,14 +9,14 @@ import sys
 from threading import Event
 
 from PySide6.QtCore import QPointF, QRectF, Qt, QThread, QUrl, Signal
-from PySide6.QtGui import QColor, QDesktopServices, QFont, QFontMetrics, QPainter, QPen
+from PySide6.QtGui import QBrush, QColor, QDesktopServices, QFont, QFontMetrics, QPainter, QPen
 from PySide6.QtWidgets import (
     QAbstractItemView, QApplication, QFrame, QGridLayout, QHBoxLayout, QHeaderView, QLabel, QListWidget,
     QMainWindow, QPlainTextEdit, QPushButton, QRadioButton, QScrollArea, QSpinBox, QSplitter,
     QStyle, QTreeWidget, QTreeWidgetItem, QVBoxLayout, QWidget,
 )
 
-from cv.autoplay import EMPTY, NUMBERS, USED, StopRequested
+from cv.autoplay import EMPTY, NUMBERS, USED, ReplayTiming, StopRequested, add_replay_timing_arguments
 from .play_session import REASON_LABELS, preview_deal, run_session
 from storage.run_log import RunLog
 from cppSolver.solver_dll import DEFAULT_DLL, ExhaustedPhase, WatchedSolver
@@ -240,20 +240,41 @@ class SolutionList(QTreeWidget):
         if self.topLevelItemCount() and (solutions or exhausted_phase):
             self.add_note("重新求解剩余牌面")
         previous_elapsed = None
+        last_row = None
+        last_steps = None
         for item in solutions:
             delta = "—" if previous_elapsed is None else f"+{item.elapsed_ms - previous_elapsed:.2f} ms"
-            self.addTopLevelItem(QTreeWidgetItem((
+            row = QTreeWidgetItem((
                 display_count(item.steps), display_count(item.hash_entries),
                 display_memory(item.peak_memory_bytes), display_ms(item.elapsed_ms), delta,
-            )))
+            ))
+            self.addTopLevelItem(row)
+            last_row = row
+            last_steps = item.steps
             previous_elapsed = item.elapsed_ms
+        if exhausted_phase == ExhaustedPhase.REFINEMENT and last_row is not None:
+            self._highlight_optimal(last_row, last_steps)
         if exhausted_phase == ExhaustedPhase.FIRST:
             self.add_note("首轮搜索已穷尽，未找到解。")
         elif exhausted_phase == ExhaustedPhase.REFINEMENT:
-            self.add_note("加时搜索已穷尽，当前路线已是最短。")
+            self.add_note("加时搜索已穷尽，当前路线已是最短。", color="#146347")
 
-    def add_note(self, text):
+    def _highlight_optimal(self, row, steps):
+        row.setText(0, f"{display_count(steps)} ★ 最优")
+        bg = QBrush(QColor("#d4f2e2"))
+        fg = QBrush(QColor("#0f5132"))
+        bold = QFont(self.font())
+        bold.setBold(True)
+        for col in range(self.columnCount()):
+            row.setBackground(col, bg)
+            row.setForeground(col, fg)
+            row.setFont(col, bold)
+            row.setToolTip(col, "已在预算内穷尽证明为全局最优解")
+
+    def add_note(self, text, *, color=None):
         item = QTreeWidgetItem((text,))
+        if color:
+            item.setForeground(0, QBrush(QColor(color)))
         self.addTopLevelItem(item)
         item.setFirstColumnSpanned(True)
 
@@ -330,12 +351,13 @@ class BoardView(QWidget):
 class Worker(QThread):
     notice = Signal(str, object)
 
-    def __init__(self, dll, count, parent, history_path, resume, preview=False):
+    def __init__(self, dll, count, parent, history_path, resume, preview=False, *, replay_timing=ReplayTiming()):
         super().__init__(parent)
         self.dll, self.count = dll, count
         self.history_path = history_path
         self.resume = resume
         self.preview = preview
+        self.replay_timing = replay_timing
         self.stop = Event()
 
     def run(self):
@@ -367,7 +389,8 @@ class Worker(QThread):
             if self.preview:
                 preview_deal(solver, self.stop, publish, journal)
             else:
-                run_session(solver, self.count, self.stop, publish, journal, self.resume)
+                run_session(solver, self.count, self.stop, publish, journal, self.resume,
+                            replay_timing=self.replay_timing)
         except StopRequested:
             self.notice.emit("end", "已停止")
         except Exception as exc:
@@ -403,10 +426,11 @@ class HistoryLoader(QThread):
 
 
 class Window(QMainWindow):
-    def __init__(self, dll, history_path=HISTORY_PATH):
+    def __init__(self, dll, history_path=HISTORY_PATH, *, replay_timing=ReplayTiming()):
         super().__init__()
         self.dll = dll
         self.history_path = history_path
+        self.replay_timing = replay_timing
         self.worker = None
         self.resume = None
         self.log_path = None
@@ -573,7 +597,8 @@ class Window(QMainWindow):
         self.board_view.show_board(None)
         self.status.setText("正在连接游戏")
         count = self.count.value() if self.fixed.isChecked() else None
-        self.worker = Worker(self.dll, count, self, self.history_path, self.resume, preview)
+        self.worker = Worker(self.dll, count, self, self.history_path, self.resume, preview,
+                             replay_timing=self.replay_timing)
         if not preview:
             self.resume = None
         self.worker.notice.connect(self.on_notice)
@@ -723,9 +748,12 @@ class Window(QMainWindow):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--dll", type=Path, default=DEFAULT_DLL)
+    add_replay_timing_arguments(parser)
     args = parser.parse_args()
     app = QApplication([sys.argv[0]])
-    window = Window(args.dll.resolve())
+    window = Window(args.dll.resolve(), replay_timing=ReplayTiming(
+        min_release_gap_ms=args.min_release_gap_ms, confirm_stable_ms=args.confirm_stable_ms,
+    ))
     window.show()
     window.fit_default_frame()
     return app.exec()

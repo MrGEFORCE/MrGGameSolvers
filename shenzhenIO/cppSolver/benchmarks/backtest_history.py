@@ -46,8 +46,8 @@ def write_line(file, row):
     file.flush()
 
 
-def inventory(root):
-    database = root / "stats.sqlite3"
+def inventory(root, *, database=None, include_logs=True):
+    database = (database or root / "stats.sqlite3").resolve()
     active = {}
     if database.is_file():
         with closing(sqlite3.connect(database.as_uri() + "?mode=ro", uri=True)) as conn:
@@ -77,7 +77,7 @@ def inventory(root):
         if board:
             add(key, outcome, board, database.name)
 
-    for logs in evidence_log_roots(root):
+    for logs in evidence_log_roots(root) if include_logs else ():
         for run in sorted(folder for folder in logs.glob("*") if folder.is_dir()):
             outcomes = completed_outcomes(run / "events.jsonl")
             for snapshot in sorted(run.glob("deal-*/input.txt")):
@@ -138,8 +138,9 @@ def select_cases(cases, prefixes):
     return list(chosen.values())
 
 
-def measure_space(board, benchmark, seconds, memory_mib=0, process_timeout=None):
-    command = [str(benchmark.resolve()), "refinement-space", "0", str(seconds * 1_000), "default"]
+def measure_space(board, benchmark, seconds, memory_mib=0, process_timeout=None, *, total_budget=False):
+    mode = "shortest-route" if total_budget else "refinement-space"
+    command = [str(benchmark.resolve()), mode, "0", str(seconds * 1_000), "default"]
     if memory_mib:
         command.append(str(memory_mib))
     try:

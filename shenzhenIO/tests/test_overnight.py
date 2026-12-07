@@ -22,6 +22,38 @@ class ImmediateEvent(Event):
 
 
 class OvernightTest(unittest.TestCase):
+    def test_win_transition_waits_for_the_button_after_the_board_clears(self):
+        blank = a.Board(((),) * 8, (a.EMPTY,) * 3)
+        new_board = a.Board((("bai",),) * 4 + ((),) * 4, (a.EMPTY,) * 3)
+        button_ready = np.zeros((*a.FRAME_SIZE, 3), dtype=np.uint8)
+        button_hidden = button_ready.copy()
+        button_hidden[session.NEW_GAME_LABEL] = 255
+        dealt = button_ready.copy()
+        frames = iter((button_hidden, button_ready))
+        game = Mock(last_frame=button_hidden)
+        clock = [0.0]
+        timing = {}
+
+        def frame():
+            game.last_frame = next(frames, dealt)
+            return game.last_frame
+
+        def click(*args):
+            self.assertIs(game.last_frame, button_ready)
+
+        game.frame.side_effect = frame
+        game.gesture.side_effect = click
+        with (
+            patch.object(a, "recognize", side_effect=lambda image, **_: new_board if image is dealt else blank),
+            patch.object(session.time, "monotonic", side_effect=lambda: clock[0]),
+            patch.object(session.time, "sleep", side_effect=lambda seconds: clock.__setitem__(0, clock[0] + seconds)),
+        ):
+            observed = session.start_next(game, ImmediateEvent(), button_ready[session.NEW_GAME_LABEL], blank,
+                                          True, Mock(), timing=timing)
+        self.assertEqual(observed, new_board)
+        self.assertEqual(timing["win_reset_frames"], 2)
+        self.assertEqual(game.gesture.call_count, 1)
+
     def test_error_timeout_and_no_solution_leave_evidence_and_continue(self):
         board = a.Board((("zh",),) * 4 + ((),) * 4, (a.EMPTY, a.USED, a.USED))
         won = a.Board(((),) * 8, (a.USED,) * 3)
@@ -176,6 +208,32 @@ class OvernightTest(unittest.TestCase):
         self.assertEqual(solver.solve.call_count, 1)
         self.assertEqual(game.perform.call_count, 7)
 
+    def test_missed_drag_retries_with_conservative_timing(self):
+        board = a.Board((("bai",),) * 4 + ((),) * 4, (a.EMPTY, a.USED, a.USED))
+        drag = ("move", "col0", "free0", 1)
+        moved = a.planned_effect(board, drag)
+        won = a.planned_effect(moved, ("collect", "bai", "free0"))
+        game, solver = Mock(), Mock()
+        solver.solve.return_value = Result(Status.SOLVED, "FOUND 2\nmove col0 -> free0\ncollect bai -> free0\n", 1)
+        game.perform.side_effect = [None, 510.0, 140.0]
+        journal = Mock()
+        with (
+            patch.object(a, "read_board", side_effect=[board, board]) as read,
+            patch.object(a, "wait_for_effect", side_effect=[a.InputInterrupted("unchanged"), moved, won]),
+            patch.object(session, "wait_for_deal", return_value=board),
+        ):
+            outcome, _, _ = session.play_deal(game, board, solver, ImmediateEvent(), Mock(), journal=journal)
+        self.assertEqual(outcome, "won")
+        self.assertEqual(solver.solve.call_count, 1)
+        self.assertEqual(read.call_count, 2)
+        self.assertEqual(game.perform.call_args_list[1].args, (drag, board))
+        self.assertEqual(game.perform.call_args_list[1].kwargs, {"conservative_drag": True})
+        final_timing = journal.event.call_args.kwargs["timing"]
+        self.assertEqual(final_timing["observe_ms"], 0)
+        self.assertEqual(final_timing["release_to_press_ms"], 140)
+        retry = next(call.kwargs for call in journal.event.call_args_list if call.args == ("step_unchanged",))
+        self.assertEqual(retry["retry_delay_ms"], 150)
+
     def test_unexpected_board_changes_are_replanned_at_most_five_times(self):
         board = a.Board((("bai",),) * 4 + ((),) * 4, (a.EMPTY, a.USED, a.USED))
         changed = a.planned_effect(board, ("move", "col3", "col4", 1))
@@ -250,7 +308,7 @@ class OvernightTest(unittest.TestCase):
         game = Mock(last_frame=None, last_frame_at=None)
         attempts = []
 
-        def start_next(game, stop, label, previous, won, remember):
+        def start_next(game, stop, label, previous, won, remember, *, timing=None):
             attempts.append(previous)
             if len(attempts) == 1:
                 raise RuntimeError("新游戏按钮被遮挡")

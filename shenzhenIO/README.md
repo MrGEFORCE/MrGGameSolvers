@@ -30,24 +30,40 @@ PowerShell 无法运行激活脚本时，可以直接用 `.\.venv\Scripts\python
 | 桌面 GUI | `python gui.py`。默认载入 `cppSolver/build/shenzhen_solver.dll`，也可传 `--dll 路径`。打开游戏的纸牌界面后，使用「开始」或 `F9` 启停，默认无尽模式，也支持指定局数。「仅判有解」识别和求解后停在第一步操作之前。实际识别和回放需要游戏窗口处于前台。 |
 | 原生文本求解 | `.\cppSolver\build\cppSolver.exe cppSolver\input.txt .local-data\solver-output.txt`。输入是文本牌面，输出首行为 `FOUND <步数>` 或 `NO_SOLUTION`，有解时后续每行一条动作。这个入口调用 C ABI 并传入零超时。 |
 | 识别与回放 CLI | `python autoplay.py --solver cppSolver/build/cppSolver.exe`。读取前台窗口并打印牌面和路线。加 `--play` 会实际操作游戏，可用 `--limit 100` 设置最多验证的动作数。连续开局和续跑用 GUI。 |
-| 实时看板 | `python -m dashboard`，然后打开 `http://127.0.0.1:8765/`。每次刷新重读数据库。`--db 路径` 可查看其他数据库，`--port 端口` 可更换端口。`python -m dashboard --output .local-data/snapshot.html` 导出静态快照。空目录第一次使用时，先启动一次 GUI 创建历史数据库。 |
+| 实时看板 | 双击 `open_dashboard.pyw` 或运行 `python open_dashboard.pyw`。入口会启动或复用 `http://127.0.0.1:8766/`，并打开浏览器。服务运行时也可直接打开 `dashboard/report.html`。每次打开或刷新都会重读 SQLite。 |
+| 手动启动或导出 | `python -m dashboard --port 8766` 手动启动实时看板，`--db 路径` 可换数据库。`python -m dashboard --output dashboard/snapshot.html` 导出离线快照。空目录第一次使用时，先启动一次 GUI 创建历史数据库。 |
 | 回测盘点 | `python -m cppSolver.benchmarks.backtest_history replay --inventory-only`，扫描 SQLite、当前日志和旧留证。换成 `--output .local-data/backtest-output` 会用当前 DLL 回测并记录逐局结果，需要一个还没有 `replay.jsonl` 的目录。 |
 | 比较求解策略 | `python bench_parallel.py --modes compact-adaptive --limit 20 --repeats 1 --output .local-data/bench-output`。默认从本地 `logs/` 取留证，`--logs` 可指定其他日志根目录，`--switch-ms`、`--cores` 和 `--memory-mib` 可覆盖实验参数。 |
-| 夜间最短路线 | `.\run_route_research.cmd`，或 `python -m cppSolver.benchmarks.route_research run --hours 8 --seconds 60`。每局独立存库和写 JSONL，重跑同一版本和预算会继续剩余牌局。脚本使用 PATH 上的 Python，从已激活虚拟环境的终端启动即可使用该环境。 |
+| 夜间最短路线 | `python run_route_research.py`。从本地 SQLite 读取开局，每局首解与最短性证明共用 10 分钟，内存保护阈值为物理内存的四分之一。每处理一局就更新进度条和 ETA，并写入 SQLite 和 JSONL。 |
 
 GUI 和识别 CLI 当前按 **1368 × 795 像素**的实际窗口截图布局识别，尺寸不符合时会报告实际测得的宽高。离线入口直接读取牌面文本或数据库。
+
+### 回放间隔调参
+
+```powershell
+python gui.py --min-release-gap-ms 280
+python gui.py --min-release-gap-ms 280 --confirm-stable-ms 40
+```
+
+- `--min-release-gap-ms` 设置松开鼠标到下一次按下的最短间隔。截图和识别已经用掉的时间计入间隔，只等待不足的部分。
+- `--confirm-stable-ms` 设置实际牌面首次完全符合预测后，等待多久再截图复核。填 `0` 时在首次完全匹配后确认。
+
+两个参数均为非负整数，单位为毫秒，默认分别为 `260` 和 `0`。换参数时退出并用新命令启动助手。识别与回放 CLI 也支持这两个参数。GUI 日志里的 `session_start.replay_timing` 保存本轮参数，`step_verified.timing.release_to_press_ms` 保存相邻操作间的实测值。
 
 ### 最短路线研究
 
 ```powershell
 python -m cppSolver.benchmarks.route_research status
 python -m cppSolver.benchmarks.route_research sync
-python -m cppSolver.benchmarks.route_research run --limit 5 --seconds 60
+python run_route_research.py --limit 5
+python run_route_research.py --hours 8
 python -m cppSolver.benchmarks.route_research rank --output .local-data/ranks.jsonl
 python -m cppSolver.benchmarks.backtest_history space --replay .local-data/backtest-output/replay.jsonl --output .local-data/deep-samples --seconds 60
 ```
 
-`status` 看研究表里已同步的样本。`sync` 导入当前可恢复牌面，`run` 默认先同步。`run --case 牌面哈希前缀` 可选择指定牌面，`run --recompute` 可重测当前版本，增大 `--seconds` 可重试此前未穷尽的牌局。构建后的 benchmark 使用文件 SHA-256 作为版本号。`rank` 把已证明的路线逐步回放，导出合法候选、两阶段启发式得分和名次。`space` 从一次标准回测里挑选少量难局深搜，逐局写出证明状态和改善时间线。
+`status` 看研究表里已同步的样本，`sync` 可从历史库和日志导入开局。夜间脚本默认同步所选数据库的 `deals`，再从 `route_boards` 取待跑牌面，运行到队列结束。加 `--database 路径` 可换库，加 `--root 数据目录` 可同时从指定目录导入历史库和日志。重跑同一求解器版本和预算会从剩余牌局继续。ETA 使用当前批次和同版本、同预算往次运行的逐局墙钟耗时均值。可用 `--case 牌面哈希前缀` 选牌面，`--recompute` 可重测当前版本，增大 `--seconds` 可重试此前未穷尽的牌局。
+
+使用夜间脚本前构建 `parallel_bench`，求解器版本以 EXE 的 SHA-256 记录。`rank` 把已证明的路线逐步回放，导出合法候选、两阶段启发式得分和名次。`space` 从一次标准回测里挑选少量难局深搜，逐局写出证明状态和改善时间线。
 
 将已有的生产 DLL 回测结果入库可用 `python -m cppSolver.benchmarks.route_research seed-replay .local-data/backtest-output/replay.jsonl`，脚本会读取同目录 `run.json` 里的 DLL 版本。复跑早期固定种子的路线对照可用 `python -m cppSolver.benchmarks.bench_short_paths --output .local-data/short-paths.jsonl`，它沿用该实验的参数。
 
@@ -64,7 +80,7 @@ python -m cppSolver.benchmarks.backtest_history space --replay .local-data/backt
 | `.local-data/` | 本地历史库 `stats.sqlite3`、`logs/` 留证、`experiments/` 原始结果、`archives/` 旧记录和回滚包。整个目录由 Git 忽略。 |
 | [`archives/`](archives/README.md) | 可分享的实验报告、必要的对照脚本和测试图索引。 |
 
-每个检出的项目默认使用自己的 `.local-data/`。也可以设置 `SHENZHEN_DATA_DIR` 为仓库外的绝对路径，再启动 GUI、看板或研究工具。`backtest_history replay --root` 和 `route_research run --root` 指的是数据目录。显式指定 `--output` 时，建议仍将原始结果放在本地数据目录。准备公开仓库时，只把审阅后的结论和复现实验所需的源码提交到 `archives/`。
+每个检出的项目默认使用自己的 `.local-data/`。也可以设置 `SHENZHEN_DATA_DIR` 为仓库外的绝对路径，再启动 GUI、看板或研究工具。显式指定 `--output` 时，建议仍将原始结果放在本地数据目录。准备公开仓库时，只把审阅后的结论和复现实验所需的源码提交到 `archives/`。
 
 ## 搬迁清单
 

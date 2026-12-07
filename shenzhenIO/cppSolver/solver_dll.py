@@ -88,6 +88,7 @@ class SearchMetrics:
     refinement_max_depth: int | None = None
     refinement_solutions: int | None = None
     refinement_hash_entries: int | None = None
+    refinement_cap_ms: int | None = None
 
 
 @dataclass(frozen=True)
@@ -139,6 +140,13 @@ class Solver:
         if self._solve_with_trace is not None:
             self._solve_with_trace.argtypes = (*self._solve_with_refinement_hash.argtypes, ct.POINTER(NativeSearchTrace))
             self._solve_with_trace.restype = ct.c_int
+        native_cap = getattr(self._dll, "shenzhen_refinement_cap_ms", None)
+        if native_cap is not None:
+            native_cap.argtypes = ()
+            native_cap.restype = ct.c_uint32
+            self.refinement_cap_ms = native_cap()
+        else:
+            self.refinement_cap_ms = 500 if self._solve_with_plan_metrics is not None else None
         self._dll.shenzhen_free.argtypes = (ct.c_void_p,)
         self._dll.shenzhen_free.restype = None
 
@@ -194,6 +202,7 @@ class Solver:
                 refinement_solutions=details.refinement_solutions if has_refinement_details else None,
                 refinement_hash_entries=(refinement_hash.value if has_refinement_details
                                          and self._solve_with_refinement_hash is not None else None),
+                refinement_cap_ms=self.refinement_cap_ms,
             ), solutions, exhausted)
         finally:
             self._dll.shenzhen_free(native.text)
@@ -240,8 +249,10 @@ class WatchedSolver:
                     detail = stderr.strip()[-4000:]
                     raise RuntimeError(f"Solver worker exited with code {process.returncode}. {detail}")
                 response = json.loads(stdout)
+                metrics = response["metrics"]
+                metrics.setdefault("refinement_cap_ms", response.get("refinement_cap_ms"))
                 return Result(Status(response["status"]), response["text"], response["elapsed_ms"],
-                              SearchMetrics(**response["metrics"]),
+                              SearchMetrics(**metrics),
                               tuple(FoundSolution(**item) for item in response.get("solutions", ())),
                               ExhaustedPhase(response.get("exhausted_phase", 0)))
             finally:
@@ -253,9 +264,12 @@ class WatchedSolver:
 def main():
     request = json.loads(sys.stdin.read())
     result = Solver(sys.argv[1]).solve(request["board"], request["timeout_ms"])
+    metrics = asdict(result.metrics)
+    # A GUI already running can receive new worker output after an update.
+    refinement_cap = metrics.pop("refinement_cap_ms")
     print(json.dumps({
         "status": int(result.status), "text": result.text, "elapsed_ms": result.elapsed_ms,
-        "metrics": asdict(result.metrics),
+        "metrics": metrics, "refinement_cap_ms": refinement_cap,
         "solutions": [asdict(item) for item in result.solutions],
         "exhausted_phase": int(result.exhausted_phase),
     }), flush=True)

@@ -7,6 +7,7 @@ from pathlib import Path
 import sqlite3
 
 from .data_paths import HISTORY_PATH
+from .timing_history import milliseconds
 
 
 def normalize_opening_board(board):
@@ -22,6 +23,15 @@ def normalize_opening_board(board):
     if len(rows) == height + 1:
         rows.append(["free", "--", "--", "--"])
     return "\n".join(" ".join(row) for row in rows) + "\n"
+
+
+def route_found_ms(steps, metrics):
+    if steps == metrics.get("first_steps") or metrics.get("saved_moves") == 0:
+        return milliseconds(metrics.get("first_solution_ms"))
+    for solution in metrics.get("improvements", ()):
+        if solution["steps"] == steps:
+            return milliseconds(solution["elapsed_ms"])
+    return None
 
 
 class RouteHistory:
@@ -48,18 +58,34 @@ class RouteHistory:
                     path_json TEXT,
                     metrics_json TEXT NOT NULL,
                     recorded_at TEXT NOT NULL,
+                    optimal_found_ms REAL,
                     PRIMARY KEY (case_id, solver_id, budget_ms, memory_mib),
                     CHECK ((steps IS NULL) = (path_json IS NULL)),
                     CHECK (status != 'optimal' OR path_json IS NOT NULL)
                 );
                 CREATE INDEX IF NOT EXISTS route_results_solver ON route_results(solver_id, status);
             """)
+            if not self._has_optimal_found_ms():
+                with self.db:
+                    self.db.execute("BEGIN IMMEDIATE")
+                    if not self._has_optimal_found_ms():
+                        self.db.execute("ALTER TABLE route_results ADD COLUMN optimal_found_ms REAL")
+                        old = self.db.execute("""
+                            SELECT rowid, steps, metrics_json FROM route_results WHERE status='optimal'
+                        """).fetchall()
+                        self.db.executemany("UPDATE route_results SET optimal_found_ms=? WHERE rowid=?", (
+                            (route_found_ms(row["steps"], json.loads(row["metrics_json"])), row["rowid"])
+                            for row in old
+                        ))
         except Exception:
             self.db.close()
             raise
 
     def close(self):
         self.db.close()
+
+    def _has_optimal_found_ms(self):
+        return any(column[1] == "optimal_found_ms" for column in self.db.execute("PRAGMA table_info(route_results)"))
 
     def remember_boards(self, cases):
         with self.db:
@@ -83,28 +109,45 @@ class RouteHistory:
             SELECT DISTINCT case_id FROM route_results WHERE solver_id=? AND (
                 status IN ('optimal','no_solution') OR
                 (budget_ms>=? AND memory_mib=?
-                 AND json_extract(metrics_json, '$.termination') != 'harness_error')
+                 AND json_extract(metrics_json, '$.termination') NOT IN ('harness_error','error','first_error'))
             )
         """, (solver_id, budget_ms, memory_mib))}
+
+    def batch_timings(self, solver_id, budget_ms, memory_mib):
+        row = self.db.execute("""
+            SELECT COUNT(wall_ms), COALESCE(SUM(wall_ms), 0)
+            FROM (
+                SELECT json_extract(metrics_json, '$.wall_ms') AS wall_ms
+                FROM route_results
+                WHERE solver_id=? AND budget_ms=? AND memory_mib=?
+                  AND json_extract(metrics_json, '$.termination') NOT IN ('harness_error','error','first_error')
+            )
+        """, (solver_id, budget_ms, memory_mib)).fetchone()
+        return tuple(row)
 
     def save(self, case_id, solver_id, budget_ms, memory_mib, status, path, metrics):
         if path is not None and (not isinstance(path, list) or any(not isinstance(move, str) for move in path)):
             raise ValueError("A route must be a list of move strings")
         path_json = json.dumps(path, separators=(",", ":")) if path is not None else None
+        steps = len(path) if path is not None else None
+        found_ms = route_found_ms(steps, metrics) if status == "optimal" else None
         with self.db:
             self.db.execute("""
-                INSERT INTO route_results VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                INSERT INTO route_results (case_id, solver_id, budget_ms, memory_mib, status, steps,
+                                           path_json, metrics_json, recorded_at, optimal_found_ms)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(case_id, solver_id, budget_ms, memory_mib) DO UPDATE SET
                     status=excluded.status, steps=excluded.steps, path_json=excluded.path_json,
-                    metrics_json=excluded.metrics_json, recorded_at=excluded.recorded_at
+                    metrics_json=excluded.metrics_json, recorded_at=excluded.recorded_at,
+                    optimal_found_ms=excluded.optimal_found_ms
                 WHERE (route_results.status NOT IN ('optimal','no_solution') AND
                        (excluded.status IN ('optimal','no_solution') OR route_results.steps IS NULL
                         OR excluded.steps <= route_results.steps))
                    OR (excluded.status=route_results.status AND
                        (excluded.status='no_solution' OR
                         (excluded.status='optimal' AND excluded.steps <= route_results.steps)))
-            """, (case_id, solver_id, budget_ms, memory_mib, status, len(path) if path is not None else None,
-                  path_json, json.dumps(metrics, ensure_ascii=False), datetime.now(timezone.utc).isoformat()))
+            """, (case_id, solver_id, budget_ms, memory_mib, status, steps,
+                  path_json, json.dumps(metrics, ensure_ascii=False), datetime.now(timezone.utc).isoformat(), found_ms))
 
     def optimal_routes(self, solver_id=None):
         return self.db.execute("""
@@ -112,7 +155,8 @@ class RouteHistory:
                 SELECT *, ROW_NUMBER() OVER (PARTITION BY case_id ORDER BY steps, recorded_at DESC, solver_id) AS choice
                 FROM route_results WHERE status='optimal' AND (? IS NULL OR solver_id=?)
             )
-            SELECT ranked.case_id, route_boards.opening_board, ranked.solver_id, ranked.path_json
+            SELECT ranked.case_id, route_boards.opening_board, ranked.solver_id, ranked.path_json,
+                   ranked.optimal_found_ms
             FROM ranked JOIN route_boards USING(case_id) WHERE choice=1 ORDER BY ranked.case_id
         """, (solver_id, solver_id))
 

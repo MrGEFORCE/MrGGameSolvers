@@ -6,8 +6,11 @@ from datetime import datetime
 from hashlib import sha256
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
+from math import ceil
 from pathlib import Path
+import socket
 import sqlite3
+from statistics import median
 from urllib.parse import urlsplit
 
 from storage.route_history import normalize_opening_board
@@ -17,12 +20,14 @@ from storage.timing_history import BUCKET_LABELS, EDGES_MS, HISTORY_PATH, MEASUR
 DIRECTORY = Path(__file__).resolve().parent
 HOST = "127.0.0.1"
 DEFAULT_PORT = 8765
+LIVE_PORT = 8766
+DASHBOARD_ID_HEADER = "X-Shenzhen-Dashboard"
 FIELDS = (
     "run_id", "deal", "ended_at", "outcome", "no_solution_reason", "opening_ms",
-    "first_solution_ms", "elapsed_ms", "refinement_ms", "saved_moves", "peak_memory_bytes",
+    "first_solution_ms", "elapsed_ms", "wall_ms", "refinement_ms", "saved_moves", "peak_memory_bytes",
     "first_peak_memory_bytes", "refinement_peak_memory_bytes", "refinement_max_depth",
     "refinement_solutions", "refinement_hash_entries", "selected_steps", "retries",
-    "opening_board", "opening_solution_json", "opening_solution_search",
+    "opening_board", "opening_solution_json", "opening_solution_search", "opening_optimal_found",
 )
 
 
@@ -83,6 +88,39 @@ def merge_deal_routes(rows, corpus):
                        search_state=max(row["search_state"], case["search_state"]))
 
 
+def latest_production_replay(db, corpus):
+    batch = db.execute("""
+        SELECT solver_id, budget_ms, memory_mib, json_extract(metrics_json, '$.batch_id') AS batch_id,
+               json_extract(metrics_json, '$.batch_total') AS batch_total
+        FROM route_results
+        WHERE json_extract(metrics_json, '$.source')='production_replay'
+        ORDER BY recorded_at DESC LIMIT 1
+    """).fetchone()
+    if batch is None:
+        return None
+    rows = db.execute("""
+        SELECT case_id, status, steps, metrics_json FROM route_results
+        WHERE solver_id=? AND budget_ms=? AND memory_mib=?
+          AND json_extract(metrics_json, '$.batch_id')=?
+    """, (batch["solver_id"], batch["budget_ms"], batch["memory_mib"], batch["batch_id"])).fetchall()
+    metrics = [json.loads(row["metrics_json"]) for row in rows]
+    first = sorted(item["first_solution_ms"] for item in metrics if item.get("first_solution_ms") is not None)
+    return {
+        "batch_id": batch["batch_id"], "solver_id": batch["solver_id"], "total": batch["batch_total"],
+        "budget_ms": batch["budget_ms"],
+        "processed": len(rows), "solved": sum(row["steps"] is not None for row in rows),
+        "proved": sum(row["status"] == "optimal" for row in rows),
+        "no_solution": sum(row["status"] == "no_solution" for row in rows),
+        "inconclusive": sum(row["status"] == "inconclusive" for row in rows),
+        "matched_optimum": sum(row["steps"] is not None and row["steps"] == corpus[row["case_id"]]["optimal_steps"]
+                               for row in rows),
+        "first_median_ms": median(first) if first else None,
+        "first_p95_ms": first[ceil(0.95 * len(first)) - 1] if first else None,
+        "refined": sum(item.get("refinement_ms") is not None for item in metrics),
+        "saved_moves": sum(item.get("saved_moves") or 0 for item in metrics),
+    }
+
+
 def snapshot(database):
     with closing(sqlite3.connect(database.resolve(strict=True).as_uri() + "?mode=ro", uri=True)) as db:
         db.row_factory = sqlite3.Row
@@ -96,9 +134,11 @@ def snapshot(database):
             FROM (SELECT {columns} FROM deals) ORDER BY ended_at DESC, deal DESC
         """)]
         corpus = route_corpus(db)
+        has_route_results = bool(corpus)
         merge_deal_routes(rows, corpus)
+        replay = latest_production_replay(db, corpus) if has_route_results else None
     return {"rows": rows, "route_boards": list(corpus.values()), "edges": EDGES_MS, "buckets": BUCKET_LABELS,
-            "generated_at": datetime.now().astimezone().isoformat(timespec="seconds")}
+            "production_replay": replay, "generated_at": datetime.now().astimezone().isoformat(timespec="seconds")}
 
 
 def render(database):
@@ -108,10 +148,32 @@ def render(database):
     return template.replace("<!-- history snapshot -->", encoded), len(data["rows"])
 
 
+def database_key(database):
+    return sha256(database.resolve().as_uri().encode()).hexdigest()
+
+
+class LocalDashboardServer(ThreadingHTTPServer):
+    allow_reuse_address = not hasattr(socket, "SO_EXCLUSIVEADDRUSE")
+
+    def server_bind(self):
+        if hasattr(socket, "SO_EXCLUSIVEADDRUSE"):
+            self.socket.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
+        super().server_bind()
+
+
 def make_server(database, port=DEFAULT_PORT):
+    key = database_key(database)
+
     class DashboardRequest(BaseHTTPRequestHandler):
         def do_GET(self):
-            if urlsplit(self.path).path != "/":
+            path = urlsplit(self.path).path
+            if path == "/health":
+                self.send_response(204)
+                self.send_header(DASHBOARD_ID_HEADER, key)
+                self.send_header("Cache-Control", "no-store")
+                self.end_headers()
+                return
+            if path != "/":
                 self.send_error(404)
                 return
             try:
@@ -128,7 +190,7 @@ def make_server(database, port=DEFAULT_PORT):
             self.end_headers()
             self.wfile.write(body)
 
-    return ThreadingHTTPServer((HOST, port), DashboardRequest)
+    return LocalDashboardServer((HOST, port), DashboardRequest)
 
 
 def main():
@@ -141,6 +203,8 @@ def main():
         parser.error("端口必须为 1 至 65535。")
     if args.output and args.db.resolve() == args.output.resolve():
         parser.error("输出文件和数据库必须使用不同路径。")
+    if args.output and args.output.resolve() == DIRECTORY / "report.html":
+        parser.error("report.html 是实时入口，请将离线快照导出到其他文件，例如 dashboard/snapshot.html。")
     try:
         if args.output:
             html, count = render(args.db)

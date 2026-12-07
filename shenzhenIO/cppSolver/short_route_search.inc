@@ -120,7 +120,11 @@ int short_route_penalty(const State& state) {
     return 4 * forced_relocations(state);
 }
 
-const CompactSearchPolicy short_route_policy{short_route_penalty, blocked_without_buffer};
+const CompactSearchPolicy legacy_short_route_policy{short_route_penalty, blocked_without_buffer};
+
+#include "route_scoring.inc"
+
+const CompactSearchPolicy short_route_policy{nullptr, blocked_without_buffer, refinement_route_score};
 
 class SharedDepth {
     struct Shard {
@@ -156,14 +160,53 @@ public:
     }
 };
 
+constexpr auto refinement_hard_cap = chrono::milliseconds(625);
+constexpr size_t minimum_refinement_moves = 25;
+
+struct RefinementBudget {
+    using Milliseconds = chrono::milliseconds;
+    Clock::time_point start;
+    double first_solution_ms;
+    Milliseconds next_checkpoint{250};
+    optional<Clock::time_point> last_improvement;
+
+    bool should_stop(Clock::time_point now, size_t best_steps) {
+        if (now < start + next_checkpoint) return false;
+        if (next_checkpoint == refinement_hard_cap) return true;
+        const bool early = next_checkpoint == Milliseconds(250);
+        const int expected_steps = 21 + (first_solution_ms >= 2) + (first_solution_ms >= 5)
+                                      + (first_solution_ms >= 10);
+        const int gap = static_cast<int>(best_steps) - expected_steps;
+        const int band = gap <= 0 ? 0 : gap <= 3 ? 1 : 2;
+        const bool recent = last_improvement && now - *last_improvement <= Milliseconds(early ? 150 : 100);
+        // Mean marginal steps saved, in thousandths, from the training portion
+        // of the archived deep searches. Rows are gaps to the conditional median.
+        constexpr int next_250[3][2] = {{284, 610}, {511, 559}, {603, 871}};
+        constexpr int next_125[3][2] = {{152, 31}, {127, 192}, {329, 340}};
+        const int expected_saved = early ? next_250[band][recent] : next_125[band][recent];
+        const auto next = early ? Milliseconds(500) : refinement_hard_cap;
+        // The historical drag cycle median was 885 ms. Use a rounded-down
+        // estimate and require a small margin before spending another slice.
+        constexpr int move_ms = 850;
+        constexpr int margin_ms = 15;
+        const auto cost = (next - next_checkpoint).count();
+        if (expected_saved * move_ms <= (cost + margin_ms) * 1000) {
+            return true;
+        }
+        next_checkpoint = next;
+        return false;
+    }
+};
+
 // Workers share a priority queue and reopen a position only for a shorter prefix.
 // Keep trace storage per worker and reconstruct after all writers have returned.
 int refine_short_route(State initial, int cores, const SearchControl& control, vector<Move>& best_path,
                        ShenzhenSearchDetails& details, uint64_t* hash_entries, SolutionTrace* timeline,
-                       Counters* stats = nullptr) {
+                       Counters* stats = nullptr, CompactSearchPolicy policy = short_route_policy,
+                       RefinementBudget* budget = nullptr) {
     auto_reduce(initial);
     if (control.memory_exceeded()) return SHENZHEN_MEMORY_LIMIT;
-    const CompactSearchRules rules{initial.live, short_route_policy};
+    const CompactSearchRules rules{initial.live, policy};
     SharedDepth seen;
     PackedFrontier frontier;
     vector<vector<SearchTrace>> traces(cores);
@@ -204,6 +247,12 @@ int refine_short_route(State initial, int cores, const SearchControl& control, v
                 {
                     unique_lock guard(queue_lock);
                     if (status >= 0) return;
+                    if (budget && budget->should_stop(Clock::now(), best_length.load(memory_order_relaxed))) {
+                        status = SHENZHEN_TIMED_OUT;
+                        guard.unlock();
+                        ready.notify_all();
+                        return;
+                    }
                     if (frontier.empty()) {
                         ready.wait_for(guard, chrono::milliseconds(2), [&] { return status >= 0 || !frontier.empty(); });
                         continue;
@@ -243,6 +292,7 @@ int refine_short_route(State initial, int cores, const SearchControl& control, v
                         }
                         best_trace = current.trace;
                         best_length.store(depth, memory_order_relaxed);
+                        if (budget) budget->last_improvement = Clock::now();
                         ++details.refinement_solutions;
                     }
                     if (status >= 0) return;

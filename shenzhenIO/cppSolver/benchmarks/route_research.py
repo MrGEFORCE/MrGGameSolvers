@@ -7,8 +7,10 @@ from datetime import datetime
 from hashlib import sha256
 from itertools import islice
 import json
+from math import ceil
 from pathlib import Path
 import subprocess
+import sys
 from tempfile import mkdtemp
 import time
 
@@ -23,8 +25,8 @@ def engine_id(path):
     return "bench:" + sha256(path.read_bytes()).hexdigest()
 
 
-def sync_boards(history, root):
-    _, cases = inventory(root.resolve())
+def sync_boards(history, root, *, database=None, include_logs=True):
+    _, cases = inventory(root.resolve(), database=database, include_logs=include_logs)
     history.remember_boards(cases)
 
 
@@ -69,15 +71,39 @@ def seed_replay(args, history):
             status, termination = "no_solution", "first_no_solution"
         else:
             continue
-        metrics = {**row["metrics"], "elapsed_ms": row["elapsed_ms"], "termination": termination}
-        history.save(row["case_id"], solver_id, 500, 0, status, path, metrics)
+        metrics = {**row["metrics"], "elapsed_ms": row["elapsed_ms"], "termination": termination,
+                   "improvements": row.get("solutions", [])}
+        history.save(row["case_id"], solver_id, metrics.get("refinement_cap_ms") or 500, 0, status, path, metrics)
         seeded[status] += 1
     print(json.dumps({"solver_id": solver_id, "seeded": seeded, **history.summary()}), flush=True)
 
 
+RETRYABLE_TERMINATIONS = {"harness_error", "error", "first_error"}
+
+
+def show_progress(done, total, samples, wall_ms, detail=""):
+    width = 20
+    filled = width * done // total
+    eta = "--"
+    if samples or done == total:
+        seconds = ceil((total - done) * wall_ms / max(1, samples) / 1_000)
+        hours, remainder = divmod(seconds, 3_600)
+        minutes, seconds = divmod(remainder, 60)
+        eta = f"{hours:02}:{minutes:02}:{seconds:02}"
+    bar = "#" * filled + "-" * (width - filled)
+    line = f"[{bar}] {done}/{total} ETA {eta} {detail}"
+    if sys.stdout.isatty():
+        print(f"\r{line:<78}", end="", flush=True)
+    else:
+        print(line.rstrip(), flush=True)
+
+
 def run(args, history):
     if not args.known_only:
-        sync_boards(history, args.root)
+        if args.root is None:
+            sync_boards(history, DATA_ROOT, database=args.database, include_logs=False)
+        else:
+            sync_boards(history, args.root)
     solver_id = engine_id(args.benchmark)
     cases = history.boards()
     if args.case:
@@ -98,28 +124,42 @@ def run(args, history):
         EXPERIMENT_ROOT.mkdir(parents=True, exist_ok=True)
         output = Path(mkdtemp(prefix=datetime.now().strftime("%Y%m%d-%H%M%S-route-research-"), dir=EXPERIMENT_ROOT))
     started = time.monotonic()
-    deadline = started + args.hours * 3_600
+    deadline = started + args.hours * 3_600 if args.hours is not None else float("inf")
+    samples, wall_ms = history.batch_timings(solver_id, args.seconds * 1_000, args.memory_mib)
     results = Counter()
+    total = len(cases)
     with (output / "routes.jsonl").open("x", encoding="utf-8") as log:
+        show_progress(0, total, samples, wall_ms)
         try:
-            for case in cases:
-                remaining = deadline - time.monotonic()
-                if remaining < 1:
+            for index, case in enumerate(cases, 1):
+                case_start = time.monotonic()
+                remaining = deadline - case_start
+                if remaining < 6:
                     break
+                seconds = args.seconds if remaining >= args.seconds + 5 else int(remaining - 5)
                 case_id = case["case_id"]
-                row = measure_space(case["board"], args.benchmark, args.seconds, args.memory_mib,
-                                    min(remaining, args.seconds + 45))
-                status = save_search(history, case_id, solver_id, args.seconds, args.memory_mib, row)
+                row = measure_space(case["board"], args.benchmark, seconds, args.memory_mib, seconds + 5,
+                                    total_budget=True)
+                if "Unknown benchmark mode: shortest-route" in row.get("error", ""):
+                    raise RuntimeError("Rebuild parallel_bench before running shortest-route searches.")
+                row["wall_ms"] = (time.monotonic() - case_start) * 1_000
+                status = save_search(history, case_id, solver_id, seconds, args.memory_mib, row)
                 results[status] += 1
-                write_line(log, {"case_id": case_id, "solver_id": solver_id, "status": status, **row})
-                print(f"{sum(results.values())}/{len(cases)} {case_id[:12]} {status} "
-                      f"({row['termination']}, {row.get('best_steps', 0)} moves)", flush=True)
+                write_line(log, {"case_id": case_id, "solver_id": solver_id, "status": status,
+                                 "budget_ms": seconds * 1_000, **row})
+                if row["termination"] not in RETRYABLE_TERMINATIONS:
+                    samples += 1
+                    wall_ms += row["wall_ms"]
+                show_progress(index, total, samples, wall_ms, f"{case_id[:8]} {row['termination']}")
         finally:
+            if sys.stdout.isatty():
+                print()
             duration = time.monotonic() - started
+            batch_limit = f"批次上限 {args.hours:g} 小时" if args.hours is not None else "批次运行到队列结束"
             (output / "README.md").write_text(
                 "# 最短路线批处理\n\n"
-                f"求解器 `{solver_id}`。每局加时 {args.seconds} 秒，本次总预算 {args.hours:g} 小时。"
-                f"处理 {sum(results.values())} / {len(cases)} 局，实际用时 {duration:.1f} 秒。\n\n"
+                f"求解器 `{solver_id}`。每局总搜索预算 {args.seconds} 秒，{batch_limit}。"
+                f"处理 {sum(results.values())} / {total} 局，实际用时 {duration:.1f} 秒。\n\n"
                 f"按求解状态计数 `{json.dumps(results)}`。逐局证据见 [routes.jsonl](routes.jsonl)。\n",
                 encoding="utf-8")
     print(json.dumps({"results": results, "seconds": duration, "archive": str(output)}), flush=True)
@@ -160,33 +200,41 @@ def rank(args, history):
     print(json.dumps(report), flush=True)
 
 
-def main():
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--database", type=Path, default=HISTORY_PATH)
-    commands = parser.add_subparsers(dest="command", required=True)
-    collect = commands.add_parser("sync", help="Copy known openings into the SQLite corpus")
-    collect.add_argument("--root", type=Path, default=DATA_ROOT)
-    commands.add_parser("status", help="Show corpus coverage")
-    seed = commands.add_parser("seed-replay", help="Import routes and certificates from a production-DLL replay")
-    seed.add_argument("replay", type=Path)
-    search = commands.add_parser("run", help="Run a bounded, resumable batch")
-    search.add_argument("--root", type=Path, default=DATA_ROOT)
+def add_run_arguments(search):
+    search.add_argument("--root", type=Path, help="Also import evidence from this data directory")
     search.add_argument("--benchmark", type=Path, default=BENCHMARK)
-    search.add_argument("--hours", type=float, default=8)
-    search.add_argument("--seconds", type=int, default=60)
-    search.add_argument("--memory-mib", type=int, default=0)
+    search.add_argument("--hours", type=float, help="Optional wall-clock limit for the batch")
+    search.add_argument("--seconds", type=int, default=600, help="Total search seconds per board (default: 600)")
+    search.add_argument("--memory-mib", type=int, default=0, help="Memory limit (default: 1/4 of physical RAM)")
     search.add_argument("--limit", type=int)
     search.add_argument("--case", action="append")
     search.add_argument("--output", type=Path)
     search.add_argument("--recompute", action="store_true")
-    search.add_argument("--known-only", action="store_true", help="Use only openings already in the database")
-    ranks = commands.add_parser("rank", help="Export per-step heuristic ranks for proven shortest paths")
-    ranks.add_argument("--benchmark", type=Path, default=BENCHMARK)
-    ranks.add_argument("--solver-id")
-    ranks.add_argument("--limit", type=int)
-    ranks.add_argument("--output", type=Path, required=True)
+    search.add_argument("--known-only", action="store_true", help="Use only openings already synced to route_boards")
+
+
+def main(*, run_only=False):
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--database", type=Path, default=HISTORY_PATH)
+    if run_only:
+        parser.set_defaults(command="run")
+        add_run_arguments(parser)
+    else:
+        commands = parser.add_subparsers(dest="command", required=True)
+        collect = commands.add_parser("sync", help="Copy known openings into the SQLite corpus")
+        collect.add_argument("--root", type=Path, default=DATA_ROOT)
+        commands.add_parser("status", help="Show corpus coverage")
+        seed = commands.add_parser("seed-replay", help="Import routes and certificates from a production-DLL replay")
+        seed.add_argument("replay", type=Path)
+        add_run_arguments(commands.add_parser("run", help="Run a bounded, resumable batch"))
+        ranks = commands.add_parser("rank", help="Export per-step heuristic ranks for proven shortest paths")
+        ranks.add_argument("--benchmark", type=Path, default=BENCHMARK)
+        ranks.add_argument("--solver-id")
+        ranks.add_argument("--limit", type=int)
+        ranks.add_argument("--output", type=Path, required=True)
     args = parser.parse_args()
-    if args.command == "run" and (not 0 < args.hours < float("inf") or args.seconds <= 0 or args.memory_mib < 0):
+    if args.command == "run" and ((args.hours is not None and not 0 < args.hours < float("inf"))
+                                  or not 0 < args.seconds <= 2_147_483 or not 0 <= args.memory_mib <= 2**31 - 1):
         parser.error("Invalid search budget")
     if getattr(args, "limit", None) is not None and args.limit < 1:
         parser.error("Limit must be positive")

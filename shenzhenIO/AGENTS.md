@@ -5,14 +5,14 @@
 ## 代码入口
 
 - `gui.py` → `gui_app/window.py` → `gui_app/play_session.py` 是实际游玩入口。`cv/autoplay.py` 管识别、鼠标输入与状态转移。
-- `cppSolver/solver.cpp` 是规则、动作和 C ABI 入口。首解走 `compact_search.inc`，加时走 `short_route_search.inc`。`solver_dll.py` 是 ctypes 与进程隔离层。默认 Release 产物统一在 `cppSolver/build/`。
+- `cppSolver/solver.cpp` 是规则、动作和 C ABI 入口。生产版与离线最短路线引擎现已统一走 `fast_state.inc` + `fast_optimal_search.inc`（纯 POD 状态机 + 分层同步 A*）；旧版 `compact_search.inc`、`short_route_search.inc` 与 `route_scoring.inc` 仍供 `parallel_bench` 对照模式使用，并已归档至 `archives/legacy-solver-20261208/`。`solver_dll.py` 是 ctypes 与进程隔离层。默认 Release 产物统一在 `cppSolver/build/`。
 - `storage/timing_history.py` 和 `storage/route_history.py` 读写本地历史库。数据路径由 `storage/data_paths.py` 统一定义，默认 `.local-data/`，可用 `SHENZHEN_DATA_DIR` 指向外部目录。`dashboard/__main__.py` 和 `template.html` 展示数据。Python 后端变更后需要重启看板服务，刷新可读取新的数据库写入。
-- `cppSolver/benchmarks/backtest_history.py` 盘点和回测，`route_research.py` 做可续跑的深搜和逐步评分。根目录的 `run_route_research.cmd` 是 Windows 夜间入口。
+- `cppSolver/benchmarks/backtest_history.py` 盘点和回测，`route_research.py` 做可续跑的深搜和逐步评分。根目录的 `python run_route_research.py` 是夜间入口。
 
 ## 现行口径
 
 - 优化求解时间时用离线牌面和原生计时，单独记录 Python 启动和操作回放时间。常规任务可以在离线完成。实际鼠标输入只在当次用户要求时运行。
-- 首解默认单线程。达到 10 ms 且队列足够大时使用 `max(1, 逻辑 CPU 数 − 2)` 个线程。首解至少 25 步才触发 500 ms 共享哈希加时。GUI 每局总搜索预算 20 秒，Windows 内存保护为物理内存的四分之一。
+- 首解默认单线程（POD `fast_first_search`），达到 10 ms 且队列足够大时使用 `max(1, 逻辑 CPU 数 − 2)` 个线程。任何有解局均直接进入 `(f, g)` 分层同步 A*（`fast_prove_optimal`），生产版加时硬上限为 **2,000 ms**（超时保留首解候选）。GUI 每局总搜索预算 20 秒，Windows 内存保护为物理内存的四分之一。
 - 用当前已知路线长度剪枝的短路线搜索只有穷尽后才给出最短证明。超时和内存停止下找到的路线仍是候选。首解耗时统计只计有首解时间的胜局。无解、超时和内存上限仍保留原始记录及原因。
 - 修复自动回放时区分两种情况。牌面未变时沿用原路线，确认实际牌面变了才重新求解并计入异常重试。开下一局失败有独立恢复和证据留存。
 

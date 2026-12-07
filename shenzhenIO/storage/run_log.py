@@ -31,7 +31,9 @@ class DealTrace:
     selected_steps: int | None = None
     opening_solution: tuple[str, ...] | None = None
     opening_solution_search: str | None = None
+    opening_optimal_found: bool | None = None
     elapsed_ms: float = 0.0
+    wall_ms: float = 0.0
     plan: tuple = ()
     reason: str = ""
     no_solution_reason: str | None = None

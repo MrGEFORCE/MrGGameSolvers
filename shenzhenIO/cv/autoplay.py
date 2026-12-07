@@ -130,8 +130,39 @@ def foundation_point(image, board, suit):
     return slot + 54, 118
 
 
+# Give the game a frame to read the new source position before pressing.
+DRAG_START_PAUSE = 0.017
+DRAG_MOVE_INTERVAL = 0.017
+DRAG_DROP_PAUSE = 0.017
+DRAG_POINTS = 1
+CONSERVATIVE_DRAG = (8, 0.020, 0.016, 0.032)
+VERIFY_STABILITY = 0.40
+MATCHED_DRAG_STABILITY = 0.225
+UNCHANGED_BOARD_TIMEOUT = 0.80
+PREDICTED_VERIFICATION = True
+
+
+@dataclass(frozen=True)
+class ReplayTiming:
+    min_release_gap_ms: int = 260
+    confirm_stable_ms: int = 0
+
+
+def add_replay_timing_arguments(parser):
+    def milliseconds(value):
+        parsed = int(value)
+        if parsed < 0:
+            raise argparse.ArgumentTypeError("expected a non-negative number of milliseconds")
+        return parsed
+
+    parser.add_argument("--min-release-gap-ms", type=milliseconds, default=ReplayTiming.min_release_gap_ms,
+                        help="minimum time from releasing the mouse to the next press (default: %(default)s ms)")
+    parser.add_argument("--confirm-stable-ms", type=milliseconds, default=ReplayTiming.confirm_stable_ms,
+                        help="wait this long after an exact board match, then check again (default: %(default)s ms, no recheck)")
+
+
 class ForegroundGame:
-    def __init__(self, stop=None, on_wait=lambda: None):
+    def __init__(self, stop=None, on_wait=lambda: None, *, min_release_gap_ms=ReplayTiming.min_release_gap_ms):
         self.window = self.find_window()
         if win32gui.GetForegroundWindow() != self.window:
             on_wait()
@@ -144,6 +175,9 @@ class ForegroundGame:
         self.screen = mss.mss()
         self.last_frame = None
         self.last_frame_at = None
+        self.last_release_at = None
+        self.min_release_gap_ms = min_release_gap_ms
+        self.stop = stop
 
     @staticmethod
     def find_window():
@@ -196,34 +230,55 @@ class ForegroundGame:
         except win32api.error as exc:
             raise InputInterrupted(str(exc)) from exc
 
-    def perform(self, move, board):
+    def perform(self, move, board, *, conservative_drag=False):
         if move[0] == "collect":
             start = end = (602, DRAGON_BUTTON_Y[move[1]])
         else:
             _, source, target, size = move
             start = card_point(board, source, size)
             if target.startswith("home"):
-                end = foundation_point(self.frame(), board, target[-1])
+                frame = self.last_frame if self.last_frame is not None else self.frame()
+                end = foundation_point(frame, board, target[-1])
             else:
                 end = card_point(board, target, 0)
-        self.gesture(start, end)
+        return self.gesture(start, end, conservative_drag=conservative_drag)
 
-    def gesture(self, start, end):
+    def gesture(self, start, end, *, conservative_drag=False):
+        dragging = start != end
+        points, start_pause, interval, drop_pause = (CONSERVATIVE_DRAG if conservative_drag else
+                                                     (DRAG_POINTS, DRAG_START_PAUSE, DRAG_MOVE_INTERVAL, DRAG_DROP_PAUSE))
+        previous_release = self.last_release_at
+        pause = start_pause if dragging else 0.035
+        if previous_release is not None and self.min_release_gap_ms:
+            start_at = previous_release + self.min_release_gap_ms / 1000 - pause
+            while (remaining := start_at - time.perf_counter()) > 0:
+                if self.stop is None:
+                    time.sleep(remaining)
+                else:
+                    self.stop.wait(remaining)
+                    check_stop(self.stop)
+        check_stop(self.stop)
         self.point(start)
-        time.sleep(0.035)
+        if pause:
+            time.sleep(pause)
+        check_stop(self.stop)
         self.require_foreground()
+        pressed_at = time.perf_counter()
         win32api.mouse_event(win32con.MOUSEEVENTF_LEFTDOWN, 0, 0, 0, 0)
         try:
-            if start != end:
-                for part in range(1, 9):
-                    time.sleep(0.023)
-                    self.point(tuple(a + (b - a) * part // 8 for a, b in zip(start, end)))
+            if dragging:
+                for part in range(1, points + 1):
+                    time.sleep(interval)
+                    self.point(tuple(a + (b - a) * part // points for a, b in zip(start, end)))
                 # Keep the button down long enough for the game to see the final cursor position.
-                time.sleep(0.045)
+                time.sleep(drop_pause)
             else:
                 time.sleep(0.06)
         finally:
             win32api.mouse_event(win32con.MOUSEEVENTF_LEFTUP, 0, 0, 0, 0)
+            self.last_release_at = time.perf_counter()
+        if previous_release is not None:
+            return (pressed_at - previous_release) * 1000
 
 
 def card_point(board, location, size):
@@ -369,18 +424,51 @@ def matching_effect(before, intended, move, observed):
     return observed != before and any(same_after_auto(effect, observed) for effect in alternatives)
 
 
-def wait_for_effect(game, before, intended, move, timeout=7, stop=None):
+def predicted_animation_delay(automatic_cards, *, collect):
+    # Sampled from normal replay. Verify the predicted board after this delay.
+    animations = automatic_cards + int(collect)
+    return animations * 0.260 if animations else 0.09
+
+
+def wait_for_effect(game, before, intended, move, timeout=7, stop=None, *, timing=None,
+                    confirm_stable_ms=ReplayTiming.confirm_stable_ms):
     previous = None
     stable_since = 0
     unchanged_since = None
-    deadline = time.monotonic() + timeout
+    started = time.monotonic()
+    deadline = started + timeout
     problem = "the board did not change"
     counter = win_marker(getattr(game, "last_frame", None))
     steady = model_auto(intended)
+    matching_drag = move[0] == "move"
+    automatic_cards = len(intended.cards()) - len(steady.cards())
+    initial_delay = (predicted_animation_delay(automatic_cards, collect=not matching_drag)
+                     if PREDICTED_VERIFICATION else 0.10)
+    initial_delay = min(initial_delay, max(0, timeout - 0.10))
+    stable_window = VERIFY_STABILITY
+    poll_interval = 0.10
+    next_delay = initial_delay
+    if timing is not None:
+        timing.update(frames=0, capture_ms=0.0, recognition_ms=0.0,
+                      automatic_cards=automatic_cards, first_probe_ms=initial_delay * 1000)
     while time.monotonic() < deadline:
-        time.sleep(0.10)
+        delay = next_delay
+        next_delay = poll_interval
+        if previous is not None:
+            remaining = max(0.0, stable_since + stable_window - time.monotonic())
+            delay = remaining if PREDICTED_VERIFICATION and previous == steady else min(delay, remaining)
+        delay = max(0.0, min(delay, deadline - time.monotonic()))
+        if stop is None:
+            time.sleep(delay)
+        else:
+            stop.wait(delay)
         check_stop(stop)
+        capture_started = time.monotonic()
         frame = game.frame()
+        recognition_started = time.monotonic()
+        if timing is not None:
+            timing["frames"] += 1
+            timing["capture_ms"] += (recognition_started - capture_started) * 1000
         try:
             observed = recognize(frame, allow_empty=True)
         except ValueError as exc:
@@ -388,27 +476,45 @@ def wait_for_effect(game, before, intended, move, timeout=7, stop=None):
             previous = None
             unchanged_since = None
             continue
+        finally:
+            if timing is not None:
+                timing["recognition_ms"] += (time.monotonic() - recognition_started) * 1000
         if observed == before:
             now = time.monotonic()
             previous = None
             if unchanged_since is None:
                 unchanged_since = now
-            elif now - unchanged_since >= 1.6:
+            elif now - unchanged_since >= UNCHANGED_BOARD_TIMEOUT:
                 raise InputInterrupted(f"Could not verify {move}: the board did not change.")
             continue
         unchanged_since = None
         if not observed.cards() and all(card == EMPTY for card in observed.free):
             if is_cleared(steady) and win_marker_changed(counter, frame):
+                if timing is not None:
+                    timing["finish_observed"] = "blank"
                 return steady
             previous = None
             continue
         if matching_effect(before, intended, move, observed):
             if is_cleared(observed):
+                if timing is not None:
+                    timing["finish_observed"] = "cleared"
                 return observed
             now = time.monotonic()
+            if observed == steady:
+                if timing is not None:
+                    timing.setdefault("full_match_ms", (now - started) * 1000)
+                if PREDICTED_VERIFICATION and not confirm_stable_ms:
+                    return observed
             if observed != previous:
                 stable_since = now
-            elif now - stable_since >= 0.40:
+                if observed == steady and PREDICTED_VERIFICATION:
+                    stable_window = confirm_stable_ms / 1000
+                else:
+                    stable_window = MATCHED_DRAG_STABILITY if matching_drag and observed == steady else VERIFY_STABILITY
+            elif now - stable_since >= stable_window:
+                if timing is not None:
+                    timing["stable_ms"] = (now - stable_since) * 1000
                 return observed
             previous = observed
         elif observed != before:
@@ -434,13 +540,15 @@ def main():
     parser.add_argument("--solver", required=True, type=Path)
     parser.add_argument("--play", action="store_true", help="execute the plan in the foreground game")
     parser.add_argument("--limit", type=int, default=100, help="maximum number of game actions")
+    add_replay_timing_arguments(parser)
     args = parser.parse_args()
     solver = args.solver.resolve(strict=True)
     ct.windll.user32.SetProcessDPIAware()
     utils.load_templates()
-    game = ForegroundGame(on_wait=lambda: print(
-        "Switch to SHENZHEN I/O within 10 seconds to start.", flush=True
-    ))
+    game = ForegroundGame(
+        min_release_gap_ms=args.min_release_gap_ms,
+        on_wait=lambda: print("Switch to SHENZHEN I/O within 10 seconds to start.", flush=True),
+    )
     board = read_board(game)
     print(board.solver_input(), end="", flush=True)
 
@@ -448,29 +556,33 @@ def main():
         directory = Path(temp)
         plan = deque()
         step = 0
+        reuse_verified_board = False
         while step < args.limit:
             if not board.cards() and board.free.count(USED) == 3:
                 print(f"Verified a cleared board after {step} actions.", flush=True)
                 return
             if not plan:
                 plan = solve(board, solver, directory)
+                reuse_verified_board = False
             if not args.play:
                 print(*plan, sep="\n")
                 return
-            current = read_board(game)
-            if current != board:
-                if not same_after_auto(board, current):
-                    raise RuntimeError("The board changed before the planned move.")
-                board = current
-                plan.clear()
-                continue
+            if not reuse_verified_board:
+                current = read_board(game)
+                if current != board:
+                    if not same_after_auto(board, current):
+                        raise RuntimeError("The board changed before the planned move.")
+                    board = current
+                    plan.clear()
+                    continue
             move = plan.popleft()
             intended = planned_effect(board, move)
             game.perform(move, board)
-            board = wait_for_effect(game, board, intended, move)
+            board = wait_for_effect(game, board, intended, move, confirm_stable_ms=args.confirm_stable_ms)
             step += 1
             print(f"{step}: {move} verified; {len(board.cards())} cards left", flush=True)
-            if board != model_auto(intended):
+            reuse_verified_board = board == model_auto(intended)
+            if not reuse_verified_board:
                 plan.clear()
                 print("Replanning from the observed automatic moves.", flush=True)
         print(f"Stopped after {args.limit} verified actions.", flush=True)

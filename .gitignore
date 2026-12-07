@@ -3,3 +3,6 @@ __pycache__/
 .idea/
 .venv/
 .vscode/
+
+# 第三方参考图，不入库
+docs/images/reference/

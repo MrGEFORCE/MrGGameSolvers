@@ -59,14 +59,14 @@ class TimingHistoryTest(unittest.TestCase):
             plan_metrics = {"first_solution_ms": 2, "refinement_ms": 5, "saved_moves": 4,
                             "first_peak_memory_bytes": 1000, "refinement_peak_memory_bytes": 2000,
                             "refinement_max_depth": 26, "refinement_solutions": 2,
-                            "refinement_hash_entries": 2030}
+                            "refinement_hash_entries": 2030, "refinement_cap_ms": 625}
             opening_board = "8 1\nzh zh zh zh -- -- -- --\nfree -- USED USED\n"
             rows = [
                 {"event": "solve_result", "deal": 1, "status": "SOLVED", "elapsed_ms": 7,
                  "search_metrics": plan_metrics},
                 {"event": "solve_result", "deal": 1, "status": "SOLVED", "elapsed_ms": 11},
                 {"event": "deal_end", "deal": 1, "outcome": "won", "elapsed_ms": 18, "time": "x",
-                 "search_metrics": plan_metrics, "selected_steps": 27, "opening_board": opening_board},
+                 "search_metrics": plan_metrics, "selected_steps": 27, "opening_board": opening_board, "wall_ms": 18000},
                 {"event": "deal_end", "deal": 2, "outcome": "won", "opening_ms": 10, "time": "x"},
                 {"event": "deal_end", "deal": 3, "outcome": "timeout", "opening_ms": 20, "time": "x"},
                 {"event": "deal_end", "deal": 4, "outcome": "no_solution", "opening_ms": 25,
@@ -83,9 +83,9 @@ class TimingHistoryTest(unittest.TestCase):
                 self.assertEqual(history.db.execute("""SELECT opening_ms, elapsed_ms, first_solution_ms,
                                       refinement_ms, saved_moves, first_peak_memory_bytes,
                                       refinement_peak_memory_bytes, refinement_max_depth, refinement_solutions,
-                                      refinement_hash_entries, selected_steps, opening_board
+                                      refinement_hash_entries, selected_steps, opening_board, wall_ms, refinement_cap_ms
                                       FROM deals WHERE deal=1""").fetchone(),
-                                 (2, 18, 2, 5, 4, 1000, 2000, 26, 2, 2030, 27, opening_board))
+                                 (2, 18, 2, 5, 4, 1000, 2000, 26, 2, 2030, 27, opening_board, 18000, 625))
                 self.assertEqual(history.db.execute("SELECT saved_moves, opening_board FROM deals WHERE deal=2").fetchone(),
                                  (None, None))
                 self.assertEqual(history.db.execute("""SELECT outcome, no_solution_reason, hash_entries
@@ -105,6 +105,23 @@ class TimingHistoryTest(unittest.TestCase):
                     history.db.execute("DELETE FROM imported_logs")
                 history.import_logs(path)
                 self.assertEqual(history.db.execute("SELECT COUNT(*) FROM deals").fetchone()[0], 0)
+
+    def test_opening_optimal_found_persists_backfills_and_reaches_dashboard(self):
+        with TemporaryDirectory() as temp:
+            database = Path(temp) / "stats.sqlite3"
+            with closing(History(database)) as history:
+                history.record(dict(run_id="r1", deal=1, time="2026-12-08T01:00:00", outcome="won",
+                                    opening_ms=1.0, opening_solution_search="exhausted",
+                                    opening_optimal_found=True))
+                history.record(dict(run_id="r1", deal=2, time="2026-12-08T01:01:00", outcome="won",
+                                    opening_ms=2.0, opening_solution_search="unfinished",
+                                    opening_optimal_found=False))
+                history.record(dict(run_id="r1", deal=3, time="2026-12-08T01:02:00", outcome="won",
+                                    opening_ms=1.5, opening_solution_search="exhausted"))
+                history.record(dict(run_id="r1", deal=4, time="2026-12-08T01:03:00", outcome="no_solution",
+                                    no_solution_reason="exhausted"))
+            rows = {row["deal"]: row["opening_optimal_found"] for row in snapshot(database)["rows"]}
+            self.assertEqual(rows, {1: 1, 2: 0, 3: 1, 4: None})
 
 
 if __name__ == "__main__":

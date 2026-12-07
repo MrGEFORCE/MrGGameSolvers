@@ -2,7 +2,6 @@
 /.venv/
 /logs/
 /stats.sqlite3*
-/dashboard/report.html
 /dashboard/snapshot.html
 __pycache__/
 /cppSolver/build/
@@ -17,3 +16,4 @@ __pycache__/
 !/archives/test-images/
 /archives/test-images/*
 !/archives/test-images/README.md
+!/archives/legacy-solver-20261208/

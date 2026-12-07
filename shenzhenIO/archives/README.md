@@ -20,7 +20,10 @@
 | 2026-12-05 20:23:54 | [90 秒长路线搜索抽查](experiments/20261205-202354-long-route-stress/README.md) |
 | 2026-12-05 20:34:17 | [最短路线入库与启发式回放](experiments/20261205-203417-optimal-routes/README.md) |
 | 2026-12-05 20:42:54 | [首解并行阈值 50 ms 与 10 ms 对照](experiments/20261205-204254-first-switch-10ms/README.md) |
+| 2026-12-08 00:41:00 | [离线最优解引擎重构与 1,434 局全量配对回测](experiments/20261208-004100-fast-optimal-prover/README.md) |
+| 2026-12-08 00:59:30 | [生产版 DLL 迁移至 POD + 分层 A* 的 1,566 局全量回测](experiments/20261208-005930-production-replay-fast-dll/README.md) |
 
 - [测试用图索引](test-images/README.md) 记录历史截图命名。本地图像保存在数据目录的 `test-images/`。
+- [旧版求解器算法源码归档（2026-12-08）](legacy-solver-20261208/README.md) 保留生产版迁移至 POD + 分层同步 A* 引擎之前的完整 C++ 求解器代码快照。
 - 逐局数据位于数据目录的 `experiments/<实验目录名>/`，与本索引里的实验目录名相同。夜间批处理默认在该目录下新建各自的运行目录。
 - 已拆分的旧数据库和日志位于本地数据目录的 `archives/`。旧 DLL、数据库备份和废弃 CMake 构建已合并至一个回滚压缩包。

@@ -21,9 +21,11 @@ select,button { min-height:40px; border:1px solid #bed0d1; color:var(--ink); bac
 select { max-width:min(380px,80vw); }
 button { cursor:pointer; }
 :focus-visible { outline:3px solid #1c9d90; outline-offset:2px; }
-.metrics { display:grid; gap:12px; grid-template-columns:repeat(4,minmax(0,1fr)); margin-bottom:16px; }
+.metrics { display:grid; gap:12px; grid-template-columns:repeat(5,minmax(0,1fr)); margin-bottom:16px; }
 .card,.panel { background:white; border:1px solid var(--line); border-radius:11px; }
 .card { padding:13px 16px; border-top:3px solid #238578; }
+.card.featured { border-top-color:#0b8f6b; background:linear-gradient(180deg,#f3fbf7 0%,#ffffff 65%); }
+.card.featured .metric-value { color:#08664d; }
 .metric-label,.note,.submetrics,small { color:var(--muted); font-size:13px; }
 .metric-value { display:block; font-size:clamp(23px,3vw,34px); font-weight:700; line-height:1.27; margin-block:5px; font-variant-numeric:tabular-nums; }
 .plots { display:grid; gap:14px; grid-template-columns:1fr 1fr; margin-bottom:16px; }
@@ -53,11 +55,13 @@ table { width:100%; border-collapse:collapse; white-space:nowrap; font-size:13px
 th,td { text-align:right; padding:8px; border-bottom:1px solid var(--line); }
 th { color:var(--muted); background:#f3f8f7; }
 th:nth-child(-n+3),td:nth-child(-n+3) { text-align:left; }
+th:nth-child(4),td:nth-child(4) { text-align:center; }
 td:nth-child(2) { font-family:Consolas,monospace; }
 tr:last-child td { border-bottom:0; }
 tr:hover td { background:#f5faf9; }
 .won { color:#056659; }
 .other { color:#8a4b16; }
+@media(max-width:1040px) { .metrics{grid-template-columns:repeat(3,minmax(0,1fr))} }
 @media(max-width:760px) { .container{width:calc(100% - 24px)} .masthead{padding:24px 0} .metrics{grid-template-columns:1fr 1fr} .plots{grid-template-columns:1fr} .filters p{margin-left:0} }
 </style>
 </head>
@@ -71,10 +75,20 @@ tr:hover td { background:#f5faf9; }
     <p id="range"></p>
   </div>
   <section class="metrics" aria-label="汇总">
+    <div class="card featured"><p class="metric-label">预算内最优率</p><strong id="optimal-rate" class="metric-value"></strong><small id="optimal-rate-note"></small></div>
     <div class="card"><p class="metric-label">完成牌局</p><strong id="total" class="metric-value"></strong><small id="won"></small></div>
     <div class="card"><p class="metric-label">第一解时间 · 中位数</p><strong id="first" class="metric-value"></strong><small id="first-tail"></small></div>
     <div class="card"><p class="metric-label">加时触发</p><strong id="refined" class="metric-value"></strong><small id="refined-note"></small></div>
     <div class="card"><p class="metric-label">加时节省步数</p><strong id="saved" class="metric-value"></strong><small id="saved-note"></small></div>
+  </section>
+  <section class="panel route-panel" id="production-replay" aria-label="正式流程回测" hidden>
+    <h2>正式流程回测</h2><p id="replay-note" class="note"></p>
+    <div class="route-metrics">
+      <div><small>已回测 / 总牌面</small><strong id="replay-processed"></strong></div>
+      <div><small>已找到路线</small><strong id="replay-solved"></strong></div>
+      <div><small>本次证明最短</small><strong id="replay-proved"></strong></div>
+    </div>
+    <div id="replay-details" class="submetrics"></div>
   </section>
   <section class="panel route-panel" aria-label="路线存储">
     <h2>路线存储</h2><p id="route-note" class="note"></p>
@@ -101,7 +115,7 @@ tr:hover td { background:#f5faf9; }
   </div>
   <section class="panel">
     <div class="table-heading"><div><h2>逐局记录</h2><p id="table-note" class="note"></p></div><button type="button" id="more">显示更多</button></div>
-    <div class="table-wrap"><table><thead><tr><th>结束时间</th><th>批次 / 局号</th><th>结果</th><th>已存解</th><th>最优解搜索</th><th>全局最优解</th><th>第一解</th><th>加时前峰值</th><th>加时</th><th>加时解数</th><th>加时哈希条目</th><th>加时后峰值</th><th>加时深度</th><th>省步</th><th>选定步数</th></tr></thead><tbody id="records"></tbody></table></div>
+    <div class="table-wrap"><table><thead><tr><th>结束时间</th><th>批次 / 局号</th><th>结果</th><th>预算内最优</th><th>已存解</th><th>最优解搜索</th><th>全局最优解</th><th>第一解</th><th>加时前峰值</th><th>加时</th><th>加时解数</th><th>加时哈希条目</th><th>加时后峰值</th><th>加时深度</th><th>省步</th><th>选定步数</th><th>全局墙钟耗时</th></tr></thead><tbody id="records"></tbody></table></div>
   </section>
 </main>
 <script type="application/json" id="snapshot"><!-- history snapshot --></script>
@@ -131,6 +145,21 @@ const matchesOutcome=(r,name)=>name==='all'||status(r)===name||(name==='other'&&
 function el(tag,value='') { const node=document.createElement(tag); node.textContent=value; return node; }
 function set(id,value) { $(id).textContent=value; }
 function captionList(id,entries) { $(id).replaceChildren(...entries.map(text=>el('span',text))); }
+if (data.production_replay) {
+    const r=data.production_replay;
+    const refinement=r.budget_ms>500?`动态加时，上限 ${r.budget_ms} ms`:`${r.budget_ms ?? 500} ms 加时`;
+    set('replay-note',`首解 + ${refinement} · DLL ${r.solver_id.slice(4,16)}`);
+    set('replay-processed',`${number(r.processed)} / ${number(r.total)}`);
+    set('replay-solved',number(r.solved));
+    set('replay-proved',number(r.proved));
+    captionList('replay-details',[
+        `达到已知最短步数 ${number(r.matched_optimum)}`,
+        `穷尽无解 ${number(r.no_solution)}`, `未判定 ${number(r.inconclusive)}`,
+        `首解中位数 ${ms(r.first_median_ms)} · P95 ${ms(r.first_p95_ms)}`,
+        `触发加时 ${number(r.refined)} 局 · 合计省 ${number(r.saved_moves)} 步`
+    ]);
+    $('production-replay').hidden=false;
+}
 function bars(id,labels,values) {
     const max=Math.max(1,...values);
     $(id).replaceChildren(...labels.map((name,i)=>{
@@ -157,6 +186,15 @@ function render() {
     const refined=rows.filter(r=>r.refinement_ms!=null);
     const saved=sorted(refined.map(r=>r.saved_moves));
     const improved=saved.filter(n=>n>0).length;
+    const liveOptimalFlag=r=>r.opening_optimal_found!==undefined
+        ?r.opening_optimal_found
+        :(r.selected_steps!=null&&r.optimal_steps!=null?(r.selected_steps<=r.optimal_steps?1:0):null);
+    const optimalTracked=rows.filter(r=>liveOptimalFlag(r)!=null);
+    const optimalHits=optimalTracked.filter(r=>liveOptimalFlag(r)===1).length;
+    set('optimal-rate',percent(optimalHits,optimalTracked.length));
+    set('optimal-rate-note',optimalTracked.length
+        ?`预算内最优 ${number(optimalHits)} / 有解 ${number(optimalTracked.length)} 局 · 未达最优 ${number(optimalTracked.length-optimalHits)} 局`
+        :'暂无实玩最优记录');
     set('range',rows.length?`${date(rows.at(-1).ended_at)} 至 ${date(rows[0].ended_at)}`:'筛选范围内暂无记录');
     set('total',number(rows.length)); set('won',`${number(wins)} 胜 · 胜率 ${percent(wins,rows.length)}`);
     set('first',ms(median(times))); set('first-tail',`P95 ${ms(percentile(times,.95))} · 最长 ${ms(times.at(-1))}`);
@@ -186,14 +224,19 @@ function render() {
     bars('selected-steps',stepLabels,bins(selectedSteps,stepEdges));
     $('records').replaceChildren(...rows.slice(0,pageSize).map(r=>{
         const tr=el('tr'); const result=status(r);
-        const values=[date(r.ended_at),`${r.run_id} / ${r.deal}`,statusNames[result]??result,
+        const flag=liveOptimalFlag(r);
+        const liveOptimal=flag===1?'是':flag===0?'否':'—';
+        const values=[date(r.ended_at),`${r.run_id} / ${r.deal}`,statusNames[result]??result,liveOptimal,
             storedSteps(r),searchState(r),optimalSteps(r),ms(r.first_search_ms),
             memory(openingPeak(r)),ms(r.refinement_ms),number(r.refinement_solutions),number(r.refinement_hash_entries),
-            memory(r.refinement_peak_memory_bytes),number(r.refinement_max_depth),number(r.saved_moves),number(r.selected_steps)];
+            memory(r.refinement_peak_memory_bytes),number(r.refinement_max_depth),number(r.saved_moves),number(r.selected_steps),
+            ms(r.wall_ms)];
         for (const [i,v] of values.entries()) {
             const td=el('td',v);
             if(i===2)td.className=result==='won'?'won':'other';
-            if(i===5&&r.optimal_steps!=null)td.className='route-ok';
+            if(i===3&&flag===1)td.className='route-ok';
+            if(i===3&&flag===0)td.className='other';
+            if(i===6&&r.optimal_steps!=null)td.className='route-ok';
             tr.append(td);
         }
         return tr;

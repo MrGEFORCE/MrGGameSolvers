@@ -12,7 +12,9 @@
 #endif
 
 #include <cstdlib>
+#include <cstdint>
 #include <cstring>
+#include <functional>
 #include <array>
 #include <vector>
 #include <string>
@@ -653,11 +655,14 @@ ShenzhenFoundSolution measure_solution(Clock::time_point start, uint64_t hash_en
 }
 
 #include "compact_search.inc"
-#include "short_route_search.inc"
+#include "fast_optimal_search.inc"
 
 #ifdef SHENZHEN_SEARCH_BENCHMARK
+#include "short_route_search.inc"
 #include "benchmarks/search_engine.inc"
 #endif
+
+constexpr auto production_refinement_cap = chrono::milliseconds(2000);
 
 int set_result(int status, string_view text, ShenzhenResult& result) {
     auto* buffer = static_cast<char*>(malloc(text.size() + 1));
@@ -757,8 +762,8 @@ extern "C" int SHENZHEN_CALL shenzhen_solve_with_trace(
         SearchControl control{timeout_ms ? start + chrono::milliseconds(timeout_ms)
                                          : Clock::time_point::max(), cancel, context, budget};
         ShenzhenFoundSolution first_solution{};
-        auto solution = compact_search(state, cores, start, control, first_solution_parallel_switch_ms, {},
-                                       (plan_metrics || trace) ? &first_solution : nullptr);
+        auto solution = fast_solver::fast_first_search(
+            state, cores, start, control, first_solution_parallel_switch_ms, &first_solution);
         const auto first_end = Clock::now();
         ShenzhenSearchDetails phases{};
         if (details || trace) phases.first_peak_memory_bytes = process_memory().peak_committed;
@@ -767,16 +772,15 @@ extern "C" int SHENZHEN_CALL shenzhen_solve_with_trace(
         if (solution.status == SHENZHEN_SOLVED) {
             ShenzhenPlanMetrics progress{first_solution.elapsed_ms, -1, 0};
             if (trace) timeline.solutions.push_back(first_solution);
-            constexpr size_t minimum_refinement_moves = 25;
-            constexpr auto refinement_budget = chrono::milliseconds(500);
-            if (solution.path.size() >= minimum_refinement_moves && first_end < control.deadline) {
+            if (first_end < control.deadline) {
                 const auto first_steps = solution.path.size();
                 const SearchControl refinement{
-                    min(control.deadline, first_end + refinement_budget), cancel, context, budget
+                    min(control.deadline, first_end + production_refinement_cap), cancel, context, budget
                 };
                 try {
-                    const int refinement_status = refine_short_route(std::move(state), cores, refinement, solution.path,
-                        phases, refinement_hash_entries, trace ? &timeline : nullptr);
+                    const int refinement_status = fast_solver::fast_prove_optimal(
+                        state, cores, refinement, solution.path, phases, refinement_hash_entries,
+                        trace ? &timeline : nullptr);
                     if (refinement_status == SHENZHEN_CANCELLED) {
                         solution.status = SHENZHEN_CANCELLED;
                     } else if (trace && refinement_status == SHENZHEN_SOLVED) {
@@ -839,6 +843,10 @@ extern "C" int SHENZHEN_CALL shenzhen_solve_with_trace(
     } catch (...) {
         return set_result(SHENZHEN_ERROR, "Unknown solver error.", *result);
     }
+}
+
+extern "C" uint32_t SHENZHEN_CALL shenzhen_refinement_cap_ms() {
+    return static_cast<uint32_t>(production_refinement_cap.count());
 }
 
 extern "C" void SHENZHEN_CALL shenzhen_free(char* text) {

@@ -19,6 +19,9 @@ DEAL_WATCHDOG_SECONDS = 180
 MAX_DEAL_RETRIES = 5
 NEW_GAME_POINT = (1228, 757)
 NEW_GAME_LABEL = (slice(748, 770), slice(1190, 1268))
+WIN_BLANK_STABILITY = 0.0
+WIN_RESET_FIRST_PROBE = 1.20
+DEAL_FIRST_PROBE = 3.80
 REASON_LABELS = {"exhausted": "搜索空间已穷尽", "timeout": "求解超时",
                  "memory_limit": "达到内存保护上限"}
 
@@ -37,14 +40,24 @@ class BoardUnavailable(RuntimeError):
     pass
 
 
-def wait_for_deal(game, stop, *, previous=None, empty=False, new=False, timeout=10):
+def wait_for_deal(game, stop, *, previous=None, empty=False, new=False, timeout=10, stable_for=0.35,
+                  first_probe=0.0, timing=None, frame_ready=None):
     deadline = time.monotonic() + timeout
     last = None
     stable_since = 0.0
+    if first_probe:
+        delay = min(first_probe, max(0.0, timeout - 0.10))
+        if stop is None:
+            time.sleep(delay)
+        else:
+            stop.wait(delay)
     while time.monotonic() < deadline:
         game_io.check_stop(stop)
+        if timing is not None:
+            timing["frames"] = timing.get("frames", 0) + 1
         try:
-            board = game_io.recognize(game.frame(), allow_empty=True)
+            frame = game.frame()
+            board = game_io.recognize(frame, allow_empty=True)
         except ValueError:
             board = None
         is_blank = blank(board)
@@ -53,23 +66,40 @@ def wait_for_deal(game, stop, *, previous=None, empty=False, new=False, timeout=
         if new and (is_blank or board == previous or
                     (board is not None and not all(cell == game_io.EMPTY for cell in board.free))):
             board = None
+        if board is not None and frame_ready is not None and not frame_ready(frame):
+            board = None
 
         now = time.monotonic()
         if board != last:
             stable_since, last = now, board
-        elif board is not None and now - stable_since >= 0.35:
+        if board is not None and now - stable_since >= stable_for:
             return board
         time.sleep(0.10)
     raise BoardUnavailable("没有读到稳定的纸牌局面。请确认游戏处于纸牌页面。")
 
 
-def start_next(game, stop, reference, previous, won, remember):
+def start_next(game, stop, reference, previous, won, remember, *, timing=None):
+    def new_game_button_visible(image):
+        actual = image[NEW_GAME_LABEL].astype(np.int16)
+        return np.mean(np.max(np.abs(actual - reference), axis=2) > 25) <= 0.20
+
     if won:
-        # The game clears the board after its win animation.
-        wait_for_deal(game, stop, empty=True)
-    image = game.frame()
-    actual = image[NEW_GAME_LABEL].astype(np.int16)
-    if np.mean(np.max(np.abs(actual - reference), axis=2) > 25) > 0.20:
+        # If the final verification still showed the cleared tableau, let
+        # the win screen reset before taking the first new screenshot.
+        first_probe = WIN_RESET_FIRST_PROBE
+        if first_probe and game.last_frame is not None:
+            try:
+                if blank(game_io.recognize(game.last_frame, allow_empty=True)):
+                    first_probe = 0.0
+            except ValueError:
+                pass
+        reset_timing = {}
+        wait_for_deal(game, stop, empty=True, stable_for=WIN_BLANK_STABILITY,
+                      first_probe=first_probe, timing=reset_timing, frame_ready=new_game_button_visible)
+        if timing is not None:
+            timing["win_reset_frames"] = reset_timing["frames"]
+    image = game.last_frame if won else game.frame()
+    if not new_game_button_visible(image):
         raise RuntimeError("无法确认「新游戏」按钮。请确认没有其他窗口或弹窗遮挡。")
 
     try:
@@ -79,7 +109,11 @@ def start_next(game, stop, reference, previous, won, remember):
     game_io.check_stop(stop)
     remember(previous)
     game.gesture(NEW_GAME_POINT, NEW_GAME_POINT)
-    return wait_for_deal(game, stop, previous=previous, new=True)
+    deal_timing = {}
+    board = wait_for_deal(game, stop, previous=previous, new=True, first_probe=DEAL_FIRST_PROBE, timing=deal_timing)
+    if timing is not None:
+        timing["deal_frames"] = deal_timing["frames"]
+    return board
 
 
 def reobserve(game, stop, trace, journal, publish):
@@ -97,7 +131,7 @@ def reobserve(game, stop, trace, journal, publish):
             stop.wait(2)
 
 
-def log_search(result, trace, journal, publish):
+def log_search(result, trace, journal, publish, *, wall_ms=None):
     trace.elapsed_ms += result.elapsed_ms
     trace.search_metrics = asdict(result.metrics)
     trace.no_solution_reason = NO_SOLUTION_REASONS.get(result.status)
@@ -107,7 +141,7 @@ def log_search(result, trace, journal, publish):
         publish("time", trace.opening_ms)
     if journal:
         journal.event("solve_result", deal=trace.number, status=result.status.name,
-                      elapsed_ms=result.elapsed_ms, total_ms=trace.elapsed_ms,
+                      elapsed_ms=result.elapsed_ms, wall_ms=wall_ms, total_ms=trace.elapsed_ms,
                       no_solution_reason=trace.no_solution_reason,
                       search_metrics=trace.search_metrics,
                       solutions=[asdict(item) for item in result.solutions],
@@ -116,7 +150,7 @@ def log_search(result, trace, journal, publish):
     publish("solutions", (result.solutions, result.exhausted_phase))
 
 
-def play_deal(game, board, solver, stop, publish, *, trace=None, journal=None):
+def play_deal(game, board, solver, stop, publish, *, trace=None, journal=None, confirm_stable_ms=0):
     trace = trace if trace is not None else DealTrace(1)
     trace.initial = trace.initial or board
     trace.observed = trace.model = board
@@ -125,6 +159,7 @@ def play_deal(game, board, solver, stop, publish, *, trace=None, journal=None):
     plan = deque()
     performed_lines = []
     unchanged = 0
+    reuse_verified_board = False
     while True:
         game_io.check_stop(stop)
         if cleared(board):
@@ -133,6 +168,7 @@ def play_deal(game, board, solver, stop, publish, *, trace=None, journal=None):
             raise RuntimeError("单局回放超过 3 分钟，跳过本局。")
 
         if not plan:
+            reuse_verified_board = False
             remaining = int(SEARCH_BUDGET_MS - trace.elapsed_ms)
             if remaining <= 0:
                 trace.no_solution_reason = "timeout"
@@ -143,9 +179,10 @@ def play_deal(game, board, solver, stop, publish, *, trace=None, journal=None):
             publish("phase", "正在求解")
             if journal:
                 journal.event("solve_begin", deal=trace.number, budget_ms=remaining)
+            search_started = time.monotonic()
             result = solver.solve(board.solver_input(), remaining, stop)
             game_io.check_stop(stop)
-            log_search(result, trace, journal, publish)
+            log_search(result, trace, journal, publish, wall_ms=(time.monotonic() - search_started) * 1000)
             if trace.no_solution_reason:
                 publish("plan", (*result.text.splitlines(), *performed_lines))
                 trace.reason = f"{REASON_LABELS[trace.no_solution_reason]}。{result.text.strip()}"
@@ -161,6 +198,7 @@ def play_deal(game, board, solver, stop, publish, *, trace=None, journal=None):
             plan.extend((line, game_io.parse_move(line)) for line in lines)
             if board == trace.initial and trace.opening_solution is None:
                 trace.opening_solution = tuple(lines)
+                trace.opening_optimal_found = (result.exhausted_phase == ExhaustedPhase.REFINEMENT)
                 if result.exhausted_phase == ExhaustedPhase.REFINEMENT:
                     trace.opening_solution_search = "exhausted"
                 elif result.metrics.refinement_ms is not None:
@@ -172,18 +210,24 @@ def play_deal(game, board, solver, stop, publish, *, trace=None, journal=None):
         line, move = plan[0]
         trace.step, trace.action = len(performed_lines) + 1, line
         started = time.monotonic()
+        step_timing = {}
         intended = steady = counter = None
+        needs_observation = not reuse_verified_board
+        reuse_verified_board = False
         try:
-            trace.stage = "read_before_step"
-            current = game_io.read_board(game, stop=stop)
-            trace.observed = current
-            if current != board:
-                if not game_io.same_after_auto(board, current):
-                    raise RuntimeError("牌面在执行前发生了意外变化。")
-                board = current
-                plan.clear()
-                publish("board", board)
-                continue
+            step_timing["observe_ms"] = 0.0
+            if needs_observation:
+                trace.stage = "read_before_step"
+                current = game_io.read_board(game, stop=stop)
+                step_timing["observe_ms"] = (time.monotonic() - started) * 1000
+                trace.observed = current
+                if current != board:
+                    if not game_io.same_after_auto(board, current):
+                        raise RuntimeError("牌面在执行前发生了意外变化。")
+                    board = current
+                    plan.clear()
+                    publish("board", board)
+                    continue
 
             trace.stage = "execute_step"
             intended = game_io.planned_effect(board, move)
@@ -194,10 +238,29 @@ def play_deal(game, board, solver, stop, publish, *, trace=None, journal=None):
                 journal.event("step_begin", deal=trace.number, step=trace.step, action=line)
             counter = game_io.win_marker(getattr(game, "last_frame", None))
             trace.stage = "input_step"
-            game.perform(move, board)
+            input_started = time.monotonic()
+            conservative_drag = bool(unchanged and move[0] == "move")
+            step_timing["conservative_drag"] = conservative_drag
+            try:
+                if conservative_drag:
+                    gap_ms = game.perform(move, board, conservative_drag=True)
+                else:
+                    gap_ms = game.perform(move, board)
+                if performed_lines and gap_ms is not None:
+                    step_timing["release_to_press_ms"] = gap_ms
+            finally:
+                step_timing["input_ms"] = (time.monotonic() - input_started) * 1000
             publish("board", steady)
             trace.stage = "verify_step"
-            board = game_io.wait_for_effect(game, board, intended, move, stop=stop)
+            verify_started = time.monotonic()
+            verification = {}
+            try:
+                board = game_io.wait_for_effect(game, board, intended, move, stop=stop, timing=verification,
+                                                confirm_stable_ms=confirm_stable_ms)
+                reuse_verified_board = board == steady
+            finally:
+                step_timing["verify_ms"] = (time.monotonic() - verify_started) * 1000
+                step_timing["verification"] = verification
         except game_io.StopRequested:
             raise
         except Exception as error:
@@ -205,7 +268,12 @@ def play_deal(game, board, solver, stop, publish, *, trace=None, journal=None):
             stack = traceback.format_exc() if journal else None
             recovery_started = time.monotonic()
             observed = reobserve(game, stop, trace, journal, publish)
-            deadline += time.monotonic() - recovery_started
+            recovery_elapsed = time.monotonic() - recovery_started
+            deadline += recovery_elapsed
+            step_timing["recovery_ms"] = recovery_elapsed * 1000
+            if journal:
+                journal.event("step_recovery", deal=trace.number, step=trace.step, action=line,
+                              stage=trace.stage, timing=step_timing)
             if (steady is not None and blank(observed) and cleared(steady)
                     and game_io.win_marker_changed(counter, getattr(game, "last_frame", None))):
                 observed = steady
@@ -220,12 +288,12 @@ def play_deal(game, board, solver, stop, publish, *, trace=None, journal=None):
             elif observed == board and (trace.stage != "execute_step" and
                   (trace.stage != "input_step" or isinstance(error, game_io.InputInterrupted))):
                 unchanged += 1
-                delay = min(4, 0.25 * 2 ** min(4, unchanged - 1))
+                delay = min(4, 0.15 * 2 ** min(5, unchanged - 1))
                 if journal:
                     if unchanged == 1:
                         journal.failure(trace, "unchanged", message, game=game, stack=stack)
                     journal.event("step_unchanged", deal=trace.number, step=trace.step,
-                                  action=line, attempts=unchanged, message=message)
+                                  action=line, attempts=unchanged, retry_delay_ms=delay * 1000, message=message)
                 publish("board", board)
                 publish("recovery", f"牌面未变化，继续尝试第 {trace.step} 步。")
                 deadline += recovery_started - started + delay
@@ -252,7 +320,8 @@ def play_deal(game, board, solver, stop, publish, *, trace=None, journal=None):
         verified_boards.add(board)
         if journal:
             journal.event("step_verified", deal=trace.number, step=trace.step, action=line,
-                          replan=board != steady)
+                          replan=board != steady, wall_ms=(time.monotonic() - started) * 1000,
+                          timing=step_timing)
         performed_lines.append(line)
         if board != steady:
             plan.clear()
@@ -298,10 +367,14 @@ def recover_next(game, stop, label, trace, won, journal, publish):
     retries = 0
     captured = set()
     clicked_from = None
+    clicked_at = None
+    started = time.monotonic()
+    timing = {}
 
     def remember(board):
-        nonlocal clicked_from
+        nonlocal clicked_from, clicked_at
         clicked_from = board
+        clicked_at = time.monotonic()
 
     while True:
         game_io.check_stop(stop)
@@ -314,8 +387,13 @@ def recover_next(game, stop, label, trace, won, journal, publish):
                 except BoardUnavailable:
                     pass
             if board is None:
-                board = start_next(game, stop, label, trace.observed, won=won, remember=remember)
-            journal.event("new_deal_ready", after_deal=trace.number, retries=retries)
+                board = start_next(game, stop, label, trace.observed, won=won, remember=remember, timing=timing)
+            finished = time.monotonic()
+            journal.event("new_deal_ready", after_deal=trace.number, retries=retries,
+                          transition_ms=(finished - started) * 1000,
+                          before_click_ms=(clicked_at - started) * 1000 if clicked_at is not None else None,
+                          after_click_ms=(finished - clicked_at) * 1000 if clicked_at is not None else None,
+                          timing=timing)
             return board
         except game_io.StopRequested:
             raise
@@ -334,13 +412,14 @@ def recover_next(game, stop, label, trace, won, journal, publish):
             stop.wait(delay)
 
 
-def connect_game(stop, journal, publish):
+def connect_game(stop, journal, publish, *, min_release_gap_ms=game_io.ReplayTiming.min_release_gap_ms):
     last_error = None
     while True:
         game_io.check_stop(stop)
         try:
             return game_io.ForegroundGame(
-                stop=stop, on_wait=lambda: publish("phase", "请切回游戏")
+                stop=stop, on_wait=lambda: publish("phase", "请切回游戏"),
+                min_release_gap_ms=min_release_gap_ms,
             )
         except game_io.StopRequested:
             raise
@@ -353,10 +432,11 @@ def connect_game(stop, journal, publish):
             stop.wait(2)
 
 
-def run_session(solver, count, stop, publish, journal=None, resume=None):
+def run_session(solver, count, stop, publish, journal=None, resume=None, *, replay_timing=game_io.ReplayTiming()):
     journal = journal if journal is not None else RunLog()
     publish("log", str(journal.path))
-    journal.event("session_start", mode="endless" if count is None else "fixed", count=count)
+    journal.event("session_start", mode="endless" if count is None else "fixed", count=count,
+                  replay_timing=asdict(replay_timing))
     if not game_io.utils.templates:
         game_io.utils.load_templates()
     reference = cv2.imread(str(game_io.const.REFERENCE_IMAGE))
@@ -368,13 +448,14 @@ def run_session(solver, count, stop, publish, journal=None, resume=None):
     completed = 0
     pending = resume
     try:
-        with closing(connect_game(stop, journal, publish)) as game:
+        with closing(connect_game(stop, journal, publish, min_release_gap_ms=replay_timing.min_release_gap_ms)) as game:
             board = None
             while count is None or number <= count:
                 game_io.check_stop(stop)
                 trace = DealTrace(number)
                 journal.event("deal_begin", deal=number)
                 stack = None
+                play_started = None
                 try:
                     if board is None:
                         publish("phase", "正在识别")
@@ -398,8 +479,10 @@ def run_session(solver, count, stop, publish, journal=None, resume=None):
                                           elapsed_ms=trace.elapsed_ms, retries=trace.retries)
                         resume = None
                     pending = trace
+                    play_started = time.monotonic()
                     outcome, elapsed, board = play_deal(
-                        game, board, solver, stop, publish, trace=trace, journal=journal
+                        game, board, solver, stop, publish, trace=trace, journal=journal,
+                        confirm_stable_ms=replay_timing.confirm_stable_ms,
                     )
                 except game_io.StopRequested:
                     raise
@@ -408,16 +491,20 @@ def run_session(solver, count, stop, publish, journal=None, resume=None):
                     outcome, elapsed = "error", trace.elapsed_ms
                     trace.reason = f"{type(exc).__name__}: {exc}"
                     stack = traceback.format_exc()
+                finally:
+                    if play_started is not None:
+                        trace.wall_ms += (time.monotonic() - play_started) * 1000
 
                 if outcome != "won":
                     folder = journal.failure(trace, outcome, trace.reason, game=game, stack=stack)
                     publish("failure", (number, trace.reason, str(folder)))
                 completed += 1
                 record = dict(run_id=journal.run_id, deal=number, outcome=outcome,
-                              opening_ms=trace.opening_ms, elapsed_ms=elapsed,
+                              opening_ms=trace.opening_ms, elapsed_ms=elapsed, wall_ms=trace.wall_ms or None,
                               opening_board=trace.initial.solver_input() if trace.initial is not None else None,
                               opening_solution=trace.opening_solution,
                               opening_solution_search=trace.opening_solution_search,
+                              opening_optimal_found=trace.opening_optimal_found,
                               selected_steps=trace.selected_steps,
                               no_solution_reason=trace.no_solution_reason,
                               search_metrics=trace.search_metrics,

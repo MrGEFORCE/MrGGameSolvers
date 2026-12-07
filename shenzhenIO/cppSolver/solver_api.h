@@ -116,6 +116,8 @@ SHENZHEN_API int SHENZHEN_CALL shenzhen_solve_with_trace(
     void* context, ShenzhenResult* result, ShenzhenMetrics* metrics,
     ShenzhenPlanMetrics* plan_metrics, ShenzhenSearchDetails* details,
     uint64_t* refinement_hash_entries, ShenzhenSearchTrace* trace);
+/* Hard cap for the short-route phase, before applying the overall deadline. */
+SHENZHEN_API uint32_t SHENZHEN_CALL shenzhen_refinement_cap_ms(void);
 SHENZHEN_API void SHENZHEN_CALL shenzhen_free(char* text);
 
 #ifdef __cplusplus

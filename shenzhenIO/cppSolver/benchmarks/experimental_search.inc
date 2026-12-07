@@ -13,7 +13,7 @@ SearchResult experimental_search(State initial, Experiment mode, int cores, Cloc
     const bool adaptive = mode == Experiment::compact_adaptive || mode == Experiment::closure_adaptive ||
                           mode == Experiment::combined_adaptive;
     CompactSearchPolicy policy;
-    if (dependency) policy.ordering_penalty = short_route_policy.ordering_penalty;
+    if (dependency) policy.ordering_penalty = legacy_short_route_policy.ordering_penalty;
     if (closure) policy.blocked = short_route_policy.blocked;
     return compact_search(std::move(initial), adaptive ? cores : 1, start, control, switch_ms, policy);
 }

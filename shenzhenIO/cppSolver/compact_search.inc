@@ -118,6 +118,7 @@ using PackedFrontier = priority_queue<PackedNode>;
 struct CompactSearchPolicy {
     int (*ordering_penalty)(const State&) = nullptr;
     bool (*blocked)(const State&) = nullptr;
+    int (*ordering_heuristic)(const State&) = nullptr;
 };
 
 struct CompactSearchRules {
@@ -126,7 +127,8 @@ struct CompactSearchRules {
 
     int score(const State& state, int depth) const {
         const int penalty = policy.ordering_penalty ? policy.ordering_penalty(state) : 0;
-        return depth + (heuristic(state) + penalty) * (live ? 2 : 1);
+        const int estimate = policy.ordering_heuristic ? policy.ordering_heuristic(state) : heuristic(state);
+        return depth + (estimate + penalty) * (live ? 2 : 1);
     }
 
     template <typename Insert, typename Enqueue>
