@@ -22,6 +22,7 @@
 | 2026-12-05 20:42:54 | [首解并行阈值 50 ms 与 10 ms 对照](experiments/20261205-204254-first-switch-10ms/README.md) |
 | 2026-12-08 00:41:00 | [离线最优解引擎重构与 1,434 局全量配对回测](experiments/20261208-004100-fast-optimal-prover/README.md) |
 | 2026-12-08 00:59:30 | [生产版 DLL 迁移至 POD + 分层 A* 的 1,566 局全量回测](experiments/20261208-005930-production-replay-fast-dll/README.md) |
+| 2026-12-09 02:05:00 | [Lean 4 形式化认证优化（P1-B 环打包 + B1 强制收集 + Phase-1 安全提交）1,434 局全量配对回测](experiments/20261209-020500-lean-certified-optimizations/README.md) |
 
 - [测试用图索引](test-images/README.md) 记录历史截图命名。本地图像保存在数据目录的 `test-images/`。
 - [旧版求解器算法源码归档（2026-12-08）](legacy-solver-20261208/README.md) 保留生产版迁移至 POD + 分层同步 A* 引擎之前的完整 C++ 求解器代码快照。

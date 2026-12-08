@@ -1,0 +1,40 @@
+\section{Optimality-Preserving Dominance}
+\label{sec:dominance}
+
+\subsection{Occupied-Slot Dragon Collection (B1)}
+
+\begin{theorem}[B1, \texttt{b1\_optimal}]
+\label{thm:b1_optimal}
+Let $s$ be valid and stable, let slot $i$ hold a dragon of type $d$, and let $\Step(s,\mathrm{collect}(d,i))=\mathrm{some}(t)$. If $\WinsIn(s,n)$, there is an $m$ with
+\begin{equation}
+1\le m\le n,\qquad \WinsIn(t,m-1).
+\end{equation}
+\end{theorem}
+
+For a solvable state this gives $d^*(s)=1+d^*(t)$, where $d^*$ is the minimum number of manual moves. One inequality follows by prepending the collection to a shortest route from $t$. The other follows by applying the theorem to a shortest route from $s$. The existence version is \texttt{b1\_winnable}. A swap of any two eligible collection slots gives isomorphic successors by \texttt{collect\_slots\_reindex}. Thus the solver may use its canonical eligible slot even if the proof starts with a slot holding $d$.
+
+The \texttt{CollectionReplay} example (Fig.~\ref{fig:b1_coupling}) shows why a fixed slot cannot serve as the buffer. Three exposed copies of $d$ lie in columns, and the fourth occupies free cell~0. Column~3 contains $b_3$, column~4 contains $[g_3,r_1]$ top first, and column~5 is empty. The original route parks the held dragon in column~5, moves $b_3$ into free cell~0, sends $g_3$ home, and collects $d$. After early collection, the same move of $b_3$ into free cell~0 is illegal because that cell is locked. Moving $b_3$ to the vacated column~5 yields a legal route and saves the dragon relocation.
+
+\begin{figure*}[!t]
+\centering
+\includegraphics[width=0.96\textwidth]{figures/fig_b1_coupling.pdf}
+\caption{Dynamic buffer-relocation coupling (\texttt{Sim} / \texttt{CollectionBuffer}) proving Theorem~\ref{thm:b1_optimal} on \texttt{CollectionReplay}. Locking free cell~0 early via $\mathrm{collect}(d,0)$ invalidates the original move $b_3:\mathrm{col}\,3\to\mathrm{free}\,0$, but the tracked dragon's moving anchor $p$ carries the displaced buffer contents: relocating $d$ to $\mathrm{col}\,5$ costs zero shadow moves and redirects $b_3$ to $\mathrm{col}\,5$, settling in zero extra moves at the original collection point (\texttt{Sim.settle}).}
+\label{fig:b1_coupling}
+\end{figure*}
+
+The proof splits a winning route at its first collection of $d$, which locks some slot $j$. The tracked copy of $d$ starts at $i$ and occupies a singleton place $p$ throughout the prefix, since it can move only to an empty destination. A fixed swap of $i$ and $j$ makes $j$ the permanent lock of the shadow state. The raw function \texttt{project} erases all copies of $d$ and places the filtered contents of the original slot $j$ at $p$. When $p$ equals $j$, the buffer is empty. This anticipates the slot the route will eventually lock, including when that slot is occupied at the start. The invariant \texttt{Sim} identifies the shadow state with \(\AutoReduce\) of the projection. Its \texttt{CollectionBuffer} consequence bounds the buffer by the surviving contents of the displaced slot.
+
+The prefix simulation uses at most one manual shadow action per original action. If the tracked dragon moves, a nonempty buffer follows it and an empty buffer costs no move. Moves of other copies of $d$ are omitted. The remaining drags are rerouted through the projected source and destination. The lemmas in \texttt{Drag} and \texttt{DragReplay} account for early automatic pops. A pop at the source shortens the moving prefix. The only run that can be placed on a ready support consists of a single ace that can itself go home automatically, so this drag can be omitted. The corresponding home-move and other-color collection lemmas handle the remaining action classes. Another collection cannot lock $j$ during the prefix because locked slots never reopen and the original route still has to collect $d$ there.
+
+At the original collection, $j$ is empty or holds $d$, so its displaced contents vanish from the projection. The shadow is exactly the normalized successor of that original collection in the chosen labeling (\texttt{Sim.settle}). The suffix is therefore replayed after relabeling, with zero actions spent to match that successor. An original route with $k$ prefix steps, one collection, and $\ell$ suffix steps gives at most $k+\ell$ steps after the early collection.
+
+\subsection{Safe Foundation Moves (B2)}
+
+The safe-building criterion motivating the first-solution phase~\cite{blake2026winnability} allows an exposed numeric card of suit $u$ and rank $k=\ell_u(s)$ to be sent home when $k\le\mu(s)+1$. Its shortest-route analogue fails.
+
+\begin{proposition}[Three-card obstruction]
+\label{prop:b2_counterexample}
+On the live state with columns $[r_3]$ and $[b_3,g_2]$ and all free cells locked, the optimal distance is one. Committing the safe move of $r_3$ home as the first action raises the total to two.
+\end{proposition}
+
+Here $\mu(s)=2$, so $r_3$ passes the safe-building test. Sending it home leaves the stable column $[b_3,g_2]$. Sending $b_3$ home instead exposes $g_2$, whose automatic removal also makes $r_3$ ready. The outcomes and initial stability are verified in \texttt{HomeCounterexample}. Three cards are minimal in this live model. A winnable state with at most two cards has no dragons. If the only other card is exposed, a flower or the lowest exposed numeric card would already reduce. If the other card is buried beneath the chosen card, sending the chosen card home exposes that last card and normalization finishes. A single exposed numeric card would also already reduce.

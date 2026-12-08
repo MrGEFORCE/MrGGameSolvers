@@ -28,6 +28,7 @@ class TimingHistoryTest(unittest.TestCase):
             database = Path(temp) / "stats.sqlite3"
             with closing(History(database)) as history:
                 fixtures = (
+                    *(("won", None, value, {}) for value in (0.19, 0.2, 0.3, 0.4, 0.5, 0.75, 1)),
                     ("won", None, 3, {"first_solution_ms": 20}),
                     ("won", None, 1000, {}),
                     ("won", None, None, {}),
@@ -42,14 +43,17 @@ class TimingHistoryTest(unittest.TestCase):
                                         no_solution_reason=reason, opening_ms=opening_ms, search_metrics=metrics))
                 gui_summary = history.summary()
 
+            dashboard = snapshot(database)
             dashboard_values = WindowTimings()
-            for row in snapshot(database)["rows"]:
+            for row in dashboard["rows"]:
                 if row["first_search_ms"] is not None:
                     dashboard_values.add(row["first_search_ms"])
             self.assertEqual(dashboard_values.summary(), gui_summary)
-            self.assertEqual(gui_summary.count, 2)
+            self.assertEqual(dashboard["edges"][:6], (0.2, 0.3, 0.4, 0.5, 0.75, 1))
+            self.assertEqual(dashboard["buckets"][:6], ("<0.2", "0.2–0.3", "0.3–0.4", "0.4–0.5", "0.5–0.75", "0.75–1"))
+            self.assertEqual(gui_summary.count, 9)
             self.assertEqual(gui_summary.maximum, 1000)
-            self.assertEqual(gui_summary.buckets[-1], 1)
+            self.assertEqual(gui_summary.buckets, (1, 1, 1, 1, 1, 1, 1, 1, 0, 0, 0, 0, 1))
 
     def test_import_deduplicates_and_uses_first_solve_with_exact_median(self):
         with TemporaryDirectory() as temp:

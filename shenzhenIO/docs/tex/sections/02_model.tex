@@ -1,0 +1,36 @@
+\section{Formal State-Transition Model}
+\label{sec:model}
+
+\begin{definition}[State and actions]
+\label{def:state}
+A deck contains one numeric card for each suit in $\{r,g,b\}$ and rank in $\{1,\ldots,9\}$, four dragons of each of three types, and one flower. A state $s$ is the triple $(\mathrm{cols},\mathrm{free},\mathrm{live})$. Its eight columns are top-first card lists, and each of its three free cells is empty, holds one card, or is locked. The predicate \texttt{ValidState} bounds each card multiplicity by its deck count and excludes flowers from free cells. The goal has no cards in either kind of place. Foundation heights need no separate fields. The function $\ell_u(s)=\mathrm{lowest}(s,u)$ is the least remaining rank of suit $u$, with sentinel $10$ when that suit is absent.
+\end{definition}
+
+A numeric card of rank $k$ can stack on a card of rank $k+1$ in a different suit. An \texttt{isRun} sequence is nonempty and satisfies this relation at every adjacent pair. An admissible column destination is empty or accepts the bottom card of the moving sequence. The partial function \texttt{applyAction} implements six actions. These are transfers of a column prefix to another column, transfers of an exposed card between a column and a free cell in either direction, manual home moves from either kind of place, and dragon collection. A manual home move requires \texttt{live} and rank $\ell_u(s)$. Collection requires four exposed dragons of the same type. It removes them and locks a chosen slot that was empty or held one of the four.
+
+Write $\lambda(s)=2$ in live mode and $0$ otherwise, and let $\mu(s)=\min_u\ell_u(s)$. A numeric card $(u,k)$ is \texttt{autoReady} exactly when
+\begin{equation}
+k=\ell_u(s), \qquad k\le \max\{\lambda(s),\mu(s)\}.
+\label{eq:readiness}
+\end{equation}
+A flower is ready in live mode. An automatic step pops an exposed ready card at zero cost, and dragons leave only through collection. \texttt{Stable} means that no automatic pop is enabled. Given a raw result $v$ from \texttt{applyAction}, the normalized transition is
+\begin{equation}
+\Step(s,a)=\mathrm{some}\bigl(\AutoReduce(v)\bigr).
+\end{equation}
+The predicate \(\WinsIn(s,n)\) records a route to a goal in exactly $n$ manual moves.
+
+\begin{theorem}[Automatic normal form]
+\label{thm:confluence}
+Every state has a unique stable normal form \(\AutoReduce(s)\). The computation terminates, preserves \texttt{ValidState}, and commutes with relabeling the columns and free cells.
+\end{theorem}
+
+\begin{proof}
+Each pop strictly decreases the number of cards. A pop at one place leaves the top card of any different place unchanged. The values of $\ell_u$ and the automatic threshold can only increase, and a retained ready card of suit $u$ still bounds $\ell_u$ from above by its own rank. Two distinct enabled pops therefore remain enabled in the opposite order and commute. In \texttt{autoReduce\_pop\_eq}, well-founded induction on card count joins these two orders. Induction along an arbitrary pop trace then identifies every stable endpoint with the computed normal form. Pops preserve the multiplicity and free-cell restrictions. A permutation maps enabled pops and their traces to enabled pops and traces, so uniqueness identifies the permuted normal form.
+\end{proof}
+
+\begin{theorem}[Symmetry reductions]
+\label{thm:symmetry}
+From stable states, the following move-generation rules preserve reachability and shortest winning distance.
+\end{theorem}
+
+The relation \(\WinsIn(s,n)\) is invariant under state and action relabeling for every $n$ (\texttt{winsIn\_reindex\_iff}). This justifies three choices of representatives. A transfer from a column or a free cell needs only one empty destination column. A column-to-free-cell transfer needs only one empty destination free cell. For transfers out of free cells, one source suffices among slots holding identical cards. Each discarded action has a retained counterpart with an isomorphic successor and the same cost. The fourth rule deletes a legal whole-column transfer to an empty column. Its normalized successor on a stable state is the same state with the two columns exchanged. The suffix can be relabeled and executed immediately, omitting that move. This last argument preserves shortest distance by removing a redundant step.

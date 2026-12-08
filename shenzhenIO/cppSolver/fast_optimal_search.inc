@@ -227,12 +227,16 @@ inline int fast_first_score(const FastState& s, int depth) {
     return depth + fast_first_heuristic(s) * (s.live ? 2 : 1);
 }
 
-// Fast POD Stage-1 search: finds an initial upper bound or proves NO_SOLUTION.
+// Fast POD Phase-1 solvability judge (Winnability-Preserving Search):
+// Uses Blake & Gent (2026) Type-1 safe commits (fast_winnability_commit) and
+// immediate dead-end pruning (fast_blocked_without_buffer) to decide solvability
+// as fast as possible. On solvable deals it also returns a legal fallback path
+// and upper bound U for Phase-2 optimal proving; on unsolvable deals it proves
+// NO_SOLUTION without entering Phase 2.
 inline SearchResult fast_first_search(const State& initial_state, int cores, Clock::time_point start,
                                       const SearchControl& control, int switch_ms,
                                       ShenzhenFoundSolution* first_solution = nullptr) {
     FastState initial = to_fast_state(initial_state);
-    fast_auto_reduce(initial);
     const bool live = initial.live != 0;
 
     SearchResult result;
@@ -241,14 +245,37 @@ inline SearchResult fast_first_search(const State& initial_state, int cores, Clo
         return result;
     }
 
-    FlatDepthTable seen;
-    priority_queue<FastPriorityNode> frontier;
     const bool adaptive = cores > 1;
     vector<vector<SearchTrace>> traces(adaptive ? cores + 1 : 1);
     traces.front().push_back({});
 
+    FastAction committed[48];
+    const int init_commits = fast_reduce_winnable(initial, committed);
+    uint64_t root_trace = 0;
+    for (int k = 0; k < init_commits; ++k) {
+        const uint64_t next_tid = static_cast<uint64_t>(traces.front().size()) << trace_worker_bits;
+        traces.front().push_back({root_trace, {committed[k].from, committed[k].to, committed[k].count}});
+        root_trace = next_tid;
+    }
+
+    if (fast_is_goal(initial)) {
+        result.status = SHENZHEN_SOLVED;
+        result.hash_entries = 1;
+        build_path(root_trace, traces, result.path);
+        if (first_solution) *first_solution = measure_solution(start, 1, result.path.size());
+        return result;
+    }
+    if (fast_blocked_without_buffer(initial)) {
+        result.status = SHENZHEN_NO_SOLUTION;
+        result.hash_entries = 1;
+        result.work.pruned = 1;
+        return result;
+    }
+
+    FlatDepthTable seen;
+    priority_queue<FastPriorityNode> frontier;
     seen.admit(fast_canonical_hash(initial), 0);
-    frontier.push({fast_pack_raw(initial), fast_first_score(initial, 0), 0, 0});
+    frontier.push({fast_pack_raw(initial), fast_first_score(initial, init_commits), init_commits, root_trace});
 
     const auto threshold = start + chrono::milliseconds(switch_ms);
     FastState state, child;
@@ -269,7 +296,7 @@ inline SearchResult fast_first_search(const State& initial_state, int cores, Clo
             if (adaptive && frontier.size() >= static_cast<size_t>(cores) && Clock::now() >= threshold) {
                 result.switched_ms = chrono::duration<double, milli>(Clock::now() - start).count();
 
-                // Parallel work-stealing Stage-1 search using the shared FlatDepthTable
+                // Parallel work-stealing solvability judge using the shared FlatDepthTable
                 struct alignas(64) FastWorker {
                     mutex lock;
                     priority_queue<FastPriorityNode> queue;
@@ -300,6 +327,7 @@ inline SearchResult fast_first_search(const State& initial_state, int cores, Clo
                         children.reserve(32);
                         FastState wstate, wchild;
                         FastAction wactions[256];
+                        FastAction wcommitted[48];
                         uint64_t wexamined = 0;
 
                         while (status.load(memory_order_relaxed) < 0) {
@@ -336,38 +364,53 @@ inline SearchResult fast_first_search(const State& initial_state, int cores, Clo
                             ++wexamined;
                             worker.work.max_depth = max(worker.work.max_depth, static_cast<uint32_t>(current->depth));
                             fast_unpack(current->board, live, wstate);
-                            if (fast_is_goal(wstate)) {
-                                if (finish(SHENZHEN_SOLVED)) {
-                                    winning_trace = current->trace;
-                                    if (first_solution) {
-                                        *first_solution = measure_solution(start, seen.size(), current->depth);
-                                    }
-                                }
-                                break;
-                            }
-                            if (fast_blocked_without_buffer(wstate)) {
-                                ++worker.work.pruned;
-                            } else {
-                                children.clear();
-                                ++worker.work.expanded;
-                                const int n_moves = fast_generate_moves(wstate, wactions);
-                                for (int i = 0; i < n_moves; ++i) {
-                                    ++worker.work.generated;
-                                    fast_apply_move(wstate, wactions[i], wchild);
-                                    if (!seen.admit(fast_canonical_hash(wchild), 0)) {
-                                        ++worker.work.hits;
-                                        continue;
-                                    }
-                                    const uint64_t tid = (static_cast<uint64_t>(my_traces.size()) << trace_worker_bits) | (owner + 1);
+
+                            children.clear();
+                            ++worker.work.expanded;
+                            const int n_moves = fast_generate_moves(wstate, wactions);
+                            for (int i = 0; i < n_moves; ++i) {
+                                if (status.load(memory_order_relaxed) >= 0) break;
+                                ++worker.work.generated;
+                                const int n_comm = fast_apply_move_winnable(wstate, wactions[i], wchild, wcommitted);
+                                const int next_depth = current->depth + 1 + n_comm;
+
+                                if (fast_is_goal(wchild)) {
+                                    uint64_t tid = (static_cast<uint64_t>(my_traces.size()) << trace_worker_bits) | (owner + 1);
                                     my_traces.push_back({current->trace, {wactions[i].from, wactions[i].to, wactions[i].count}});
-                                    const int next_depth = current->depth + 1;
-                                    children.push_back({fast_pack_raw(wchild), fast_first_score(wchild, next_depth), next_depth, tid});
+                                    for (int k = 0; k < n_comm; ++k) {
+                                        const uint64_t next_tid = (static_cast<uint64_t>(my_traces.size()) << trace_worker_bits) | (owner + 1);
+                                        my_traces.push_back({tid, {wcommitted[k].from, wcommitted[k].to, wcommitted[k].count}});
+                                        tid = next_tid;
+                                    }
+                                    if (finish(SHENZHEN_SOLVED)) {
+                                        winning_trace = tid;
+                                        if (first_solution) {
+                                            *first_solution = measure_solution(start, seen.size(), next_depth);
+                                        }
+                                    }
+                                    break;
                                 }
-                                if (!children.empty()) {
-                                    outstanding.fetch_add(children.size(), memory_order_relaxed);
-                                    lock_guard lock(worker.lock);
-                                    for (const auto& c : children) worker.queue.push(c);
+                                if (!seen.admit(fast_canonical_hash(wchild), 0)) {
+                                    ++worker.work.hits;
+                                    continue;
                                 }
+                                if (fast_blocked_without_buffer(wchild)) {
+                                    ++worker.work.pruned;
+                                    continue;
+                                }
+                                uint64_t tid = (static_cast<uint64_t>(my_traces.size()) << trace_worker_bits) | (owner + 1);
+                                my_traces.push_back({current->trace, {wactions[i].from, wactions[i].to, wactions[i].count}});
+                                for (int k = 0; k < n_comm; ++k) {
+                                    const uint64_t next_tid = (static_cast<uint64_t>(my_traces.size()) << trace_worker_bits) | (owner + 1);
+                                    my_traces.push_back({tid, {wcommitted[k].from, wcommitted[k].to, wcommitted[k].count}});
+                                    tid = next_tid;
+                                }
+                                children.push_back({fast_pack_raw(wchild), fast_first_score(wchild, next_depth), next_depth, tid});
+                            }
+                            if (!children.empty() && status.load(memory_order_relaxed) < 0) {
+                                outstanding.fetch_add(children.size(), memory_order_relaxed);
+                                lock_guard lock(worker.lock);
+                                for (const auto& c : children) worker.queue.push(c);
                             }
                             outstanding.fetch_sub(1, memory_order_release);
                         }
@@ -406,30 +449,47 @@ inline SearchResult fast_first_search(const State& initial_state, int cores, Clo
         frontier.pop();
         result.work.max_depth = max(result.work.max_depth, static_cast<uint32_t>(current.depth));
         fast_unpack(current.board, live, state);
-        if (fast_is_goal(state)) {
-            if (first_solution) *first_solution = measure_solution(start, seen.size(), current.depth);
-            result.status = SHENZHEN_SOLVED;
-            build_path(current.trace, traces, result.path);
-            break;
-        }
-        if (fast_blocked_without_buffer(state)) {
-            ++result.work.pruned;
-            continue;
-        }
+
         ++result.work.expanded;
         const int n_moves = fast_generate_moves(state, actions);
+        bool solved_here = false;
         for (int i = 0; i < n_moves; ++i) {
             ++result.work.generated;
-            fast_apply_move(state, actions[i], child);
+            const int n_comm = fast_apply_move_winnable(state, actions[i], child, committed);
+            const int next_depth = current.depth + 1 + n_comm;
+
+            if (fast_is_goal(child)) {
+                uint64_t tid = static_cast<uint64_t>(traces.front().size()) << trace_worker_bits;
+                traces.front().push_back({current.trace, {actions[i].from, actions[i].to, actions[i].count}});
+                for (int k = 0; k < n_comm; ++k) {
+                    const uint64_t next_tid = static_cast<uint64_t>(traces.front().size()) << trace_worker_bits;
+                    traces.front().push_back({tid, {committed[k].from, committed[k].to, committed[k].count}});
+                    tid = next_tid;
+                }
+                if (first_solution) *first_solution = measure_solution(start, seen.size(), next_depth);
+                result.status = SHENZHEN_SOLVED;
+                build_path(tid, traces, result.path);
+                solved_here = true;
+                break;
+            }
             if (!seen.admit(fast_canonical_hash(child), 0)) {
                 ++result.work.hits;
                 continue;
             }
-            const uint64_t tid = static_cast<uint64_t>(traces.front().size()) << trace_worker_bits;
+            if (fast_blocked_without_buffer(child)) {
+                ++result.work.pruned;
+                continue;
+            }
+            uint64_t tid = static_cast<uint64_t>(traces.front().size()) << trace_worker_bits;
             traces.front().push_back({current.trace, {actions[i].from, actions[i].to, actions[i].count}});
-            const int next_depth = current.depth + 1;
+            for (int k = 0; k < n_comm; ++k) {
+                const uint64_t next_tid = static_cast<uint64_t>(traces.front().size()) << trace_worker_bits;
+                traces.front().push_back({tid, {committed[k].from, committed[k].to, committed[k].count}});
+                tid = next_tid;
+            }
             frontier.push({fast_pack_raw(child), fast_first_score(child, next_depth), next_depth, tid});
         }
+        if (solved_here) break;
     }
     result.hash_entries = seen.size();
     return result;
@@ -445,14 +505,39 @@ inline int fast_prove_optimal(const State& initial_state, int cores, const Searc
                               vector<Move>& best_path, ShenzhenSearchDetails& details,
                               uint64_t* hash_entries, SolutionTrace* timeline, Counters* stats = nullptr) {
     FastState initial = to_fast_state(initial_state);
-    fast_auto_reduce(initial);
+    FastAction init_committed[4];
+    const int init_commits = fast_reduce_optimal(initial, init_committed);
     const bool live = initial.live != 0;
 
     if (control.memory_exceeded()) return SHENZHEN_MEMORY_LIMIT;
 
-    const int init_h = fast_lower_bound(initial);
     const size_t init_best = best_path.size();
-    if (init_best == 0 || static_cast<size_t>(init_h) >= init_best || fast_blocked_without_buffer(initial)) {
+    if (fast_is_goal(initial)) {
+        if (static_cast<size_t>(init_commits) < init_best) {
+            vector<vector<SearchTrace>> init_traces(1);
+            init_traces.front().push_back({});
+            uint64_t tid = 0;
+            for (int k = 0; k < init_commits; ++k) {
+                const uint64_t next_tid = static_cast<uint64_t>(init_traces.front().size()) << trace_worker_bits;
+                init_traces.front().push_back({tid, {init_committed[k].from, init_committed[k].to, init_committed[k].count}});
+                tid = next_tid;
+            }
+            vector<Move> shorter;
+            build_path(tid, init_traces, shorter);
+            best_path.swap(shorter);
+            ++details.refinement_solutions;
+            if (timeline) {
+                timeline->solutions.push_back(measure_solution(
+                    timeline->start, timeline->first_hash_entries + 1, static_cast<size_t>(init_commits)));
+            }
+        }
+        if (hash_entries) *hash_entries = 1;
+        return SHENZHEN_SOLVED;
+    }
+
+    const int init_h = fast_lower_bound(initial);
+    const int init_f = init_commits + init_h;
+    if (init_best == 0 || static_cast<size_t>(init_f) >= init_best || fast_blocked_without_buffer(initial)) {
         if (hash_entries) *hash_entries = 1;
         return SHENZHEN_SOLVED;
     }
@@ -471,17 +556,26 @@ inline int fast_prove_optimal(const State& initial_state, int cores, const Searc
     const int worker_slots = cores > 1 ? cores : 1;
     vector<vector<SearchTrace>> traces(worker_slots);
     traces.front().push_back({});
+    uint64_t root_trace = 0;
+    for (int k = 0; k < init_commits; ++k) {
+        const uint64_t next_tid = static_cast<uint64_t>(traces.front().size()) << trace_worker_bits;
+        traces.front().push_back({root_trace, {init_committed[k].from, init_committed[k].to, init_committed[k].count}});
+        root_trace = next_tid;
+    }
 
     struct alignas(64) WorkerState {
         Counters work;
-        vector<vector<FrontierNode>> out_by_f;
+        // Indexed by [n_b1_commits (0..3)][next_f]
+        array<vector<vector<FrontierNode>>, 4> out_by_dg;
     };
     vector<WorkerState> worker_states(worker_slots);
-    for (auto& ws : worker_states) ws.out_by_f.resize(max_f);
+    for (auto& ws : worker_states) {
+        for (int k = 0; k < 4; ++k) ws.out_by_dg[k].resize(max_f);
+    }
 
-    seen.admit(fast_canonical_hash(initial), 0);
-    if (init_h < max_f) {
-        bucket_at(init_h, 0).push_back({fast_pack_raw(initial), 0});
+    seen.admit(fast_canonical_hash(initial), init_commits);
+    if (init_f < max_f) {
+        bucket_at(init_f, init_commits).push_back({fast_pack_raw(initial), root_trace});
     }
 
     atomic<size_t> best_length{init_best};
@@ -502,7 +596,7 @@ inline int fast_prove_optimal(const State& initial_state, int cores, const Searc
     int final_status = SHENZHEN_SOLVED;
 
     try {
-        for (int f_cur = init_h; f_cur < static_cast<int>(best_length.load(memory_order_relaxed)); ++f_cur) {
+        for (int f_cur = init_f; f_cur < static_cast<int>(best_length.load(memory_order_relaxed)); ++f_cur) {
             if (abort_status.load(memory_order_relaxed) >= 0) break;
 
             for (int g_cur = 0; g_cur <= f_cur; ++g_cur) {
@@ -525,7 +619,6 @@ inline int fast_prove_optimal(const State& initial_state, int cores, const Searc
                 }
 
                 const size_t n_nodes = frontier.size();
-                const int next_g = g_cur + 1;
                 atomic<size_t> next_idx{0};
                 constexpr size_t CHUNK = 64;
 
@@ -533,9 +626,10 @@ inline int fast_prove_optimal(const State& initial_state, int cores, const Searc
                     auto& ws = worker_states[owner];
                     auto& work = ws.work;
                     auto& my_traces = traces[owner];
-                    auto& out_by_f = ws.out_by_f;
+                    auto& out_by_dg = ws.out_by_dg;
                     FastState state, child;
                     FastAction actions[256];
+                    FastAction committed[4];
 
                     for (size_t idx = start_i; idx < end_i; ++idx) {
                         if (abort_status.load(memory_order_relaxed) >= 0 ||
@@ -559,22 +653,28 @@ inline int fast_prove_optimal(const State& initial_state, int cores, const Searc
                         const int n_moves = fast_generate_moves(state, actions);
                         for (int m = 0; m < n_moves; ++m) {
                             ++work.generated;
-                            fast_apply_move(state, actions[m], child);
+                            const int n_comm = fast_apply_move_optimal(state, actions[m], child, committed);
+                            const int child_g = g_cur + 1 + n_comm;
 
                             if (fast_is_goal(child)) {
-                                const uint64_t tid = (static_cast<uint64_t>(my_traces.size()) << trace_worker_bits) | owner;
+                                uint64_t tid = (static_cast<uint64_t>(my_traces.size()) << trace_worker_bits) | owner;
                                 my_traces.push_back({node.trace, {actions[m].from, actions[m].to, actions[m].count}});
+                                for (int k = 0; k < n_comm; ++k) {
+                                    const uint64_t next_tid = (static_cast<uint64_t>(my_traces.size()) << trace_worker_bits) | owner;
+                                    my_traces.push_back({tid, {committed[k].from, committed[k].to, committed[k].count}});
+                                    tid = next_tid;
+                                }
                                 lock_guard guard(best_lock);
-                                if (static_cast<size_t>(next_g) < best_length.load(memory_order_relaxed)) {
+                                if (static_cast<size_t>(child_g) < best_length.load(memory_order_relaxed)) {
                                     best_trace = tid;
-                                    best_length.store(static_cast<size_t>(next_g), memory_order_relaxed);
+                                    best_length.store(static_cast<size_t>(child_g), memory_order_relaxed);
                                     ++details.refinement_solutions;
                                     if (timeline) {
                                         timeline->solutions.push_back(measure_solution(
                                             timeline->start, timeline->first_hash_entries + seen.size(),
-                                            static_cast<size_t>(next_g)));
+                                            static_cast<size_t>(child_g)));
                                     }
-                                    if (next_g <= f_cur) {
+                                    if (child_g <= f_cur) {
                                         found_optimal_in_f.store(true, memory_order_relaxed);
                                         return;
                                     }
@@ -583,11 +683,13 @@ inline int fast_prove_optimal(const State& initial_state, int cores, const Searc
                             }
 
                             const size_t bound = best_length.load(memory_order_relaxed);
-                            const int h = fast_lower_bound(child);
-                            const int next_f = next_g + h;
-                            if (static_cast<size_t>(next_f) >= bound || next_f >= max_f) continue;
+                            const int f_cap = static_cast<int>(min<size_t>(bound, static_cast<size_t>(max_f)));
+                            if (child_g + 1 >= f_cap) continue;
+                            const int h = fast_lower_bound(child, f_cap - child_g);
+                            const int next_f = child_g + h;
+                            if (next_f >= f_cap) continue;
 
-                            if (!seen.admit(fast_canonical_hash(child), next_g)) {
+                            if (!seen.admit(fast_canonical_hash(child), child_g)) {
                                 ++work.hits;
                                 continue;
                             }
@@ -596,9 +698,14 @@ inline int fast_prove_optimal(const State& initial_state, int cores, const Searc
                                 continue;
                             }
 
-                            const uint64_t tid = (static_cast<uint64_t>(my_traces.size()) << trace_worker_bits) | owner;
+                            uint64_t tid = (static_cast<uint64_t>(my_traces.size()) << trace_worker_bits) | owner;
                             my_traces.push_back({node.trace, {actions[m].from, actions[m].to, actions[m].count}});
-                            out_by_f[next_f].push_back({fast_pack_raw(child), tid});
+                            for (int k = 0; k < n_comm; ++k) {
+                                const uint64_t next_tid = (static_cast<uint64_t>(my_traces.size()) << trace_worker_bits) | owner;
+                                my_traces.push_back({tid, {committed[k].from, committed[k].to, committed[k].count}});
+                                tid = next_tid;
+                            }
+                            out_by_dg[n_comm][next_f].push_back({fast_pack_raw(child), tid});
                         }
                     }
                 };
@@ -662,27 +769,30 @@ inline int fast_prove_optimal(const State& initial_state, int cores, const Searc
                     known_upper = cur_upper;
                 }
 
-                // Merge thread-local outputs into global buckets for next_g.
+                // Merge thread-local outputs into global buckets for g_cur + 1 + k.
                 const int active_workers = (n_nodes < 128 || cores <= 1) ? 1 : pool.worker_count();
                 for (int w = 0; w < active_workers; ++w) {
-                    auto& out_by_f = worker_states[w].out_by_f;
-                    for (int f = f_cur; f < known_upper; ++f) {
-                        auto& src = out_by_f[f];
-                        if (src.empty()) continue;
-                        if (next_g <= f) {
-                            auto& dst = bucket_at(f, next_g);
-                            if (dst.empty()) {
-                                dst.swap(src);
+                    auto& out_by_dg = worker_states[w].out_by_dg;
+                    for (int k = 0; k < 4; ++k) {
+                        const int target_g = g_cur + 1 + k;
+                        for (int f = f_cur; f < known_upper; ++f) {
+                            auto& src = out_by_dg[k][f];
+                            if (src.empty()) continue;
+                            if (target_g <= f) {
+                                auto& dst = bucket_at(f, target_g);
+                                if (dst.empty()) {
+                                    dst.swap(src);
+                                } else {
+                                    dst.insert(dst.end(), src.begin(), src.end());
+                                    src.clear();
+                                }
                             } else {
-                                dst.insert(dst.end(), src.begin(), src.end());
                                 src.clear();
                             }
-                        } else {
-                            src.clear();
                         }
-                    }
-                    for (int f = known_upper; f < max_f; ++f) {
-                        if (!out_by_f[f].empty()) vector<FrontierNode>().swap(out_by_f[f]);
+                        for (int f = known_upper; f < max_f; ++f) {
+                            if (!out_by_dg[k][f].empty()) vector<FrontierNode>().swap(out_by_dg[k][f]);
+                        }
                     }
                 }
             }

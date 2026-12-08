@@ -425,6 +425,308 @@ inline void fast_apply_move(const FastState& src, const FastAction& act, FastSta
     fast_auto_reduce(dst);
 }
 
+// Lean-certified optimality-preserving reduction for Phase-2 optimal proving:
+//   1. Standard 0-cost fast_auto_reduce(s).
+//   2. B1 Safe Dragon Collect (shenzhenIO/lean/Shenzhen/SafeCollection.lean: `b1_optimal`):
+//      whenever a stable state has >= 1 copy of dragon `w` in a free cell `slot`
+//      and all 4 copies of `w` are exposed, collecting `w` into `slot` preserves
+//      the exact optimal manual action count: d*(s) = 1 + d*(step(s, collect(w, slot))).
+// Returns the number of committed B1 actions (at most 3).
+inline int fast_reduce_optimal(FastState& s, FastAction* committed) {
+    fast_auto_reduce(s);
+    int n_committed = 0;
+    while (true) {
+        int word_slot[3] = {-1, -1, -1};
+        bool any_free_word = false;
+        for (int j = 0; j < 3; ++j) {
+            const uint8_t card = s.free[j];
+            if (is_word(card)) {
+                const uint8_t w = static_cast<uint8_t>(card - CARD_WORD_FIRST);
+                if (word_slot[w] < 0) word_slot[w] = j;
+                any_free_word = true;
+            }
+        }
+        if (!any_free_word) break;
+
+        uint8_t exposed_words[3] = {0, 0, 0};
+        for (int c = 0; c < 8; ++c) {
+            const uint8_t l = s.len[c];
+            if (l > 0) {
+                const uint8_t top = s.cols[c][l - 1];
+                if (is_word(top)) ++exposed_words[top - CARD_WORD_FIRST];
+            }
+        }
+        for (int j = 0; j < 3; ++j) {
+            const uint8_t card = s.free[j];
+            if (is_word(card)) ++exposed_words[card - CARD_WORD_FIRST];
+        }
+
+        bool did_commit = false;
+        for (uint8_t w = 0; w < 3; ++w) {
+            if (word_slot[w] >= 0 && exposed_words[w] == 4) {
+                const uint8_t word = static_cast<uint8_t>(CARD_WORD_FIRST + w);
+                // Use canonical fast_collection_slot to match generate_moves & GUI action encoding
+                // (proven isomorphic to word_slot[w] by Lean `collect_slots_reindex`).
+                const int slot = fast_collection_slot(s, word);
+                if (slot < 0) continue;
+                committed[n_committed++] = {static_cast<uint8_t>(14 + w), static_cast<uint8_t>(8 + slot), 0};
+                for (int c = 0; c < 8; ++c) {
+                    if (s.len[c] > 0 && s.cols[c][s.len[c] - 1] == word) --s.len[c];
+                }
+                for (int j = 0; j < 3; ++j) {
+                    if (s.free[j] == word) s.free[j] = CARD_EMPTY;
+                }
+                s.free[slot] = CARD_USED;
+                fast_auto_reduce(s);
+                did_commit = true;
+                break;
+            }
+        }
+        if (!did_commit) break;
+    }
+    return n_committed;
+}
+
+inline int fast_apply_move_optimal(const FastState& src, const FastAction& act, FastState& dst, FastAction* committed) {
+    dst = src;
+    if (act.from >= 14) {
+        const uint8_t word = static_cast<uint8_t>(CARD_WORD_FIRST + (act.from - 14));
+        for (int c = 0; c < 8; ++c) {
+            if (dst.len[c] > 0 && dst.cols[c][dst.len[c] - 1] == word) --dst.len[c];
+        }
+        for (int j = 0; j < 3; ++j) {
+            if (dst.free[j] == word) dst.free[j] = CARD_EMPTY;
+        }
+        dst.free[act.to - 8] = CARD_USED;
+    } else if (act.to >= 11) {
+        if (act.from < 8) --dst.len[act.from];
+        else dst.free[act.from - 8] = CARD_EMPTY;
+    } else if (act.from < 8) {
+        if (act.to < 8) {
+            const uint8_t src_len = dst.len[act.from];
+            const uint8_t start = static_cast<uint8_t>(src_len - act.count);
+            uint8_t dst_len = dst.len[act.to];
+            for (uint8_t i = 0; i < act.count; ++i) dst.cols[act.to][dst_len++] = dst.cols[act.from][start + i];
+            dst.len[act.to] = dst_len;
+            dst.len[act.from] = start;
+        } else {
+            dst.free[act.to - 8] = dst.cols[act.from][--dst.len[act.from]];
+        }
+    } else {
+        const uint8_t card = dst.free[act.from - 8];
+        dst.free[act.from - 8] = CARD_EMPTY;
+        dst.cols[act.to][dst.len[act.to]++] = card;
+    }
+    return fast_reduce_optimal(dst, committed);
+}
+
+// Single-pass fused auto_reduce + Winnability-Preserving Type-1 Commit Dominance
+// (for Phase-1 solvability judgment ONLY; reuses suit_mask/lowest with zero extra board scan):
+//   1. Standard auto_reduce (0-cost automatic moves).
+//   2. Blake & Gent (2026) Theorem 1 / Corollary 3(4) Safe Foundation Commit (WB = false,
+//      different-suit): when s.live && min_low >= 2, any exposed card with
+//      rank == lowest[suit] && rank <= min_low + 1 is committed immediately.
+//   3. Safe Dragon Collect: when >= 1 copy of dragon `w` is already in a free cell and
+//      all 4 copies are exposed, commit Collect(w) immediately (never reduces empty free cells).
+inline int fast_reduce_winnable(FastState& s, FastAction* committed) {
+    uint16_t suit_mask[3] = {0, 0, 0};
+    for (int c = 0; c < 8; ++c) {
+        const uint8_t l = s.len[c];
+        for (uint8_t i = 0; i < l; ++i) {
+            const uint8_t card = s.cols[c][i];
+            if (is_number(card)) suit_mask[CARD_SUIT[card]] |= CARD_RANK_BIT[card];
+        }
+    }
+    for (int j = 0; j < 3; ++j) {
+        const uint8_t card = s.free[j];
+        if (is_number(card)) suit_mask[CARD_SUIT[card]] |= CARD_RANK_BIT[card];
+    }
+
+    int lowest[3] = {
+        lowest_from_mask(suit_mask[0]),
+        lowest_from_mask(suit_mask[1]),
+        lowest_from_mask(suit_mask[2])
+    };
+    const int floor_limit = s.live ? 2 : 0;
+    auto calc_min_low = [&]() {
+        int m = lowest[0] < lowest[1] ? lowest[0] : lowest[1];
+        if (lowest[2] < m) m = lowest[2];
+        return m;
+    };
+
+    int min_low = calc_min_low();
+    int limit = min_low > floor_limit ? min_low : floor_limit;
+    int n_committed = 0;
+    bool changed;
+
+    do {
+        changed = false;
+
+        // 1. Standard 0-cost auto_reduce
+        bool auto_changed;
+        do {
+            auto_changed = false;
+            for (int c = 0; c < 8; ++c) {
+                while (s.len[c] > 0) {
+                    const uint8_t top = s.cols[c][s.len[c] - 1];
+                    if (s.live && top == CARD_HUA) {
+                        --s.len[c];
+                        auto_changed = true;
+                        continue;
+                    }
+                    if (is_number(top)) {
+                        const uint8_t su = CARD_SUIT[top];
+                        const uint8_t rk = CARD_RANK[top];
+                        if (rk <= limit && rk == lowest[su]) {
+                            --s.len[c];
+                            suit_mask[su] &= ~CARD_RANK_BIT[top];
+                            lowest[su] = lowest_from_mask(suit_mask[su]);
+                            min_low = calc_min_low();
+                            limit = min_low > floor_limit ? min_low : floor_limit;
+                            auto_changed = true;
+                            continue;
+                        }
+                    }
+                    break;
+                }
+            }
+            for (int j = 0; j < 3; ++j) {
+                const uint8_t card = s.free[j];
+                if (s.live && card == CARD_HUA) {
+                    s.free[j] = CARD_EMPTY;
+                    auto_changed = true;
+                } else if (is_number(card)) {
+                    const uint8_t su = CARD_SUIT[card];
+                    const uint8_t rk = CARD_RANK[card];
+                    if (rk <= limit && rk == lowest[su]) {
+                        s.free[j] = CARD_EMPTY;
+                        suit_mask[su] &= ~CARD_RANK_BIT[card];
+                        lowest[su] = lowest_from_mask(suit_mask[su]);
+                        min_low = calc_min_low();
+                        limit = min_low > floor_limit ? min_low : floor_limit;
+                        auto_changed = true;
+                    }
+                }
+            }
+        } while (auto_changed);
+
+        // 2. Fast-path check: Safe Dragon Collect (only if at least one dragon sits in a free cell)
+        uint8_t free_word_mask = 0;
+        for (int j = 0; j < 3; ++j) {
+            const uint8_t card = s.free[j];
+            if (is_word(card)) free_word_mask |= static_cast<uint8_t>(1u << (card - CARD_WORD_FIRST));
+        }
+        if (free_word_mask) {
+            uint8_t exposed_words[3] = {0, 0, 0};
+            for (int c = 0; c < 8; ++c) {
+                if (s.len[c] > 0) {
+                    const uint8_t top = s.cols[c][s.len[c] - 1];
+                    if (is_word(top)) ++exposed_words[top - CARD_WORD_FIRST];
+                }
+            }
+            for (int j = 0; j < 3; ++j) {
+                const uint8_t card = s.free[j];
+                if (is_word(card)) ++exposed_words[card - CARD_WORD_FIRST];
+            }
+            for (uint8_t w = 0; w < 3; ++w) {
+                if ((free_word_mask & (1u << w)) && exposed_words[w] == 4) {
+                    const uint8_t word = static_cast<uint8_t>(CARD_WORD_FIRST + w);
+                    const int slot = fast_collection_slot(s, word);
+                    if (slot >= 0) {
+                        committed[n_committed++] = {static_cast<uint8_t>(14 + w), static_cast<uint8_t>(8 + slot), 0};
+                        for (int c = 0; c < 8; ++c) {
+                            if (s.len[c] > 0 && s.cols[c][s.len[c] - 1] == word) --s.len[c];
+                        }
+                        for (int j = 0; j < 3; ++j) {
+                            if (s.free[j] == word) s.free[j] = CARD_EMPTY;
+                        }
+                        s.free[slot] = CARD_USED;
+                        changed = true;
+                        break;
+                    }
+                }
+            }
+            if (changed) continue;
+        }
+
+        // 3. Blake & Gent Theorem 1 Safe Foundation Commit (can only fire when live && min_low >= 2)
+        if (s.live && min_low >= 2 && min_low < 10) {
+            const int safe_limit = min_low + 1;
+            for (int c = 0; c < 8; ++c) {
+                if (s.len[c] == 0) continue;
+                const uint8_t top = s.cols[c][s.len[c] - 1];
+                if (is_number(top)) {
+                    const uint8_t su = CARD_SUIT[top];
+                    const int rk = CARD_RANK[top];
+                    if (rk == lowest[su] && rk <= safe_limit) {
+                        committed[n_committed++] = {static_cast<uint8_t>(c), static_cast<uint8_t>(11 + su), 1};
+                        --s.len[c];
+                        suit_mask[su] &= ~CARD_RANK_BIT[top];
+                        lowest[su] = lowest_from_mask(suit_mask[su]);
+                        min_low = calc_min_low();
+                        limit = min_low > floor_limit ? min_low : floor_limit;
+                        changed = true;
+                        break;
+                    }
+                }
+            }
+            if (changed) continue;
+            for (int j = 0; j < 3; ++j) {
+                const uint8_t card = s.free[j];
+                if (is_number(card)) {
+                    const uint8_t su = CARD_SUIT[card];
+                    const int rk = CARD_RANK[card];
+                    if (rk == lowest[su] && rk <= safe_limit) {
+                        committed[n_committed++] = {static_cast<uint8_t>(8 + j), static_cast<uint8_t>(11 + su), 1};
+                        s.free[j] = CARD_EMPTY;
+                        suit_mask[su] &= ~CARD_RANK_BIT[card];
+                        lowest[su] = lowest_from_mask(suit_mask[su]);
+                        min_low = calc_min_low();
+                        limit = min_low > floor_limit ? min_low : floor_limit;
+                        changed = true;
+                        break;
+                    }
+                }
+            }
+        }
+    } while (changed);
+
+    return n_committed;
+}
+
+inline int fast_apply_move_winnable(const FastState& src, const FastAction& act, FastState& dst, FastAction* committed) {
+    dst = src;
+    if (act.from >= 14) {
+        const uint8_t word = static_cast<uint8_t>(CARD_WORD_FIRST + (act.from - 14));
+        for (int c = 0; c < 8; ++c) {
+            if (dst.len[c] > 0 && dst.cols[c][dst.len[c] - 1] == word) --dst.len[c];
+        }
+        for (int j = 0; j < 3; ++j) {
+            if (dst.free[j] == word) dst.free[j] = CARD_EMPTY;
+        }
+        dst.free[act.to - 8] = CARD_USED;
+    } else if (act.to >= 11) {
+        if (act.from < 8) --dst.len[act.from];
+        else dst.free[act.from - 8] = CARD_EMPTY;
+    } else if (act.from < 8) {
+        if (act.to < 8) {
+            const uint8_t src_len = dst.len[act.from];
+            const uint8_t start = static_cast<uint8_t>(src_len - act.count);
+            uint8_t dst_len = dst.len[act.to];
+            for (uint8_t i = 0; i < act.count; ++i) dst.cols[act.to][dst_len++] = dst.cols[act.from][start + i];
+            dst.len[act.to] = dst_len;
+            dst.len[act.from] = start;
+        } else {
+            dst.free[act.to - 8] = dst.cols[act.from][--dst.len[act.from]];
+        }
+    } else {
+        const uint8_t card = dst.free[act.from - 8];
+        dst.free[act.from - 8] = CARD_EMPTY;
+        dst.cols[act.to][dst.len[act.to]++] = card;
+    }
+    return fast_reduce_winnable(dst, committed);
+}
+
 // Native-integer version of blocked_without_buffer (exact same relaxation semantics).
 inline bool fast_blocked_without_buffer(const FastState& s) {
     if (!s.live) return false;
@@ -523,43 +825,298 @@ inline bool fast_blocked_without_buffer(const FastState& s) {
     return true;
 }
 
-// Provably admissible AND consistent lower bound h_lb(s) <= d*(s).
-// Proof sketch:
-//   1. Each uncollected dragon suit still on the board requires 1 Collect action.
-//   2. A number card `x` in column `c` above a lower same-suit card OR above any
-//      number card `y` with rank(x) > max(floor_limit, rank(y)) can NEVER leave
-//      column `c` via auto_reduce while `y` stays below it; thus `x` must leave
-//      via a manual Transfer.
-//   3. A dragon card `w` above another copy of the same dragon `w` in the same
-//      column cannot be collected while the lower copy is covered, and never stacks
-//      with any other card; thus it must leave via a manual Transfer.
-//   4. Distinct maximal stackable runs cannot share the first departure Transfer
-//      of their flagged cards, and Transfer actions are disjoint from Collect actions.
-//   5. Any single action decreases this count by at most 1 (consistent).
-inline int fast_lower_bound(const FastState& s) {
+// Exact maximum matching on an undirected graph over <= 8 columns (bitmask adjacency).
+inline int fast_max_matching_8(uint8_t mask, const uint8_t adj[8]) {
+    while (mask) {
+        const int v = __builtin_ctz(static_cast<unsigned>(mask));
+        const uint8_t vbit = static_cast<uint8_t>(1u << v);
+        const uint8_t nbrs = static_cast<uint8_t>(adj[v] & mask);
+        if (!nbrs) {
+            mask = static_cast<uint8_t>(mask & ~vbit);
+            continue;
+        }
+        if (__builtin_popcount(static_cast<unsigned>(mask)) <= 3) return 1;
+        int best = 0;
+        for (uint8_t u_iter = nbrs; u_iter; u_iter &= static_cast<uint8_t>(u_iter - 1u)) {
+            const int u = __builtin_ctz(static_cast<unsigned>(u_iter));
+            const uint8_t rem = static_cast<uint8_t>(mask & ~vbit & ~(1u << u));
+            const int cand = 1 + fast_max_matching_8(rem, adj);
+            if (cand > best) best = cand;
+        }
+        // Degree-1 vertex v: matching (v, u) is always optimal, so only branch on skip if deg(v) >= 2.
+        if (nbrs & static_cast<uint8_t>(nbrs - 1u)) {
+            const int skip = fast_max_matching_8(static_cast<uint8_t>(mask & ~vbit), adj);
+            if (skip > best) best = skip;
+        }
+        return best;
+    }
+    return 0;
+}
+
+// Exact maximum disjoint packing of 2-column edges and 3-column triples over <= 8 columns.
+inline int fast_max_ring_pack_8(uint8_t mask, const uint8_t adj[8], const uint8_t* tris, int n_tris) {
+    if (__builtin_popcount(static_cast<unsigned>(mask)) < 2) return 0;
+    const int v = __builtin_ctz(static_cast<unsigned>(mask));
+    const uint8_t vbit = static_cast<uint8_t>(1u << v);
+    const uint8_t without_v = static_cast<uint8_t>(mask & ~vbit);
+    int best = fast_max_ring_pack_8(without_v, adj, tris, n_tris);
+    for (uint8_t u_iter = static_cast<uint8_t>(adj[v] & without_v); u_iter;
+         u_iter &= static_cast<uint8_t>(u_iter - 1u)) {
+        const int u = __builtin_ctz(static_cast<unsigned>(u_iter));
+        const int cand = 1 + fast_max_ring_pack_8(
+            static_cast<uint8_t>(without_v & ~(1u << u)), adj, tris, n_tris);
+        if (cand > best) best = cand;
+    }
+    for (int i = 0; i < n_tris; ++i) {
+        const uint8_t tm = tris[i];
+        if ((tm & vbit) && (tm & mask) == tm) {
+            const int cand = 1 + fast_max_ring_pack_8(
+                static_cast<uint8_t>(mask & ~tm), adj, tris, n_tris);
+            if (cand > best) best = cand;
+        }
+    }
+    return best;
+}
+
+// Exact computation of (maxRingPackBound(s) - baseLowerBound(s)) as formally proven
+// admissible and consistent in Lean 4 (shenzhenIO/lean/Shenzhen/DeadlockBound.lean):
+//   maxRingPackBound_consistent, maxRingPackBound_admissible.
+// Identity: any ring touching a column with colBound[c] >= 1 has net gain <= 0 over
+// omitting it, so maxRingPackBound(s) === baseLowerBound(s) + max disjoint pack of
+// certified rings supported on columns with colBound[c] == 0.
+inline int fast_extra_ring_pack_bound(const FastState& s, uint8_t uncharged_mask) {
+    // Fast 12-byte register-only pre-scan: detect whether any potential low-rank or
+    // mixed dragon ring can even exist before touching rank arrays.
+    uint8_t low_mask[3][3] = {};
+    uint8_t num_over_d[3] = {};
+    uint8_t drag_over_d[3] = {};
+
+    for (uint8_t m = uncharged_mask; m; m &= static_cast<uint8_t>(m - 1u)) {
+        const int c = __builtin_ctz(static_cast<unsigned>(m));
+        const uint8_t bit = static_cast<uint8_t>(1u << c);
+        const uint8_t l = s.len[c];
+        for (uint8_t i = 1; i < l; ++i) {
+            const uint8_t lo = s.cols[c][i - 1];
+            const uint8_t hi = s.cols[c][i];
+            if (is_number(hi)) {
+                if (is_number(lo)) {
+                    if (CARD_RANK[hi] == 2 && CARD_RANK[lo] == 1) {
+                        const uint8_t su_hi = CARD_SUIT[hi];
+                        const uint8_t su_lo = CARD_SUIT[lo];
+                        if (su_hi != su_lo) {
+                            low_mask[su_hi][su_lo] |= bit;
+                        }
+                    }
+                } else if (is_word(lo)) {
+                    num_over_d[lo - CARD_WORD_FIRST] |= bit;
+                }
+            } else if (is_word(hi) && is_number(lo)) {
+                drag_over_d[hi - CARD_WORD_FIRST] |= bit;
+            }
+        }
+    }
+
+    const bool has_low01 = (low_mask[0][1] && low_mask[1][0] && ((low_mask[0][1] | low_mask[1][0]) & ((low_mask[0][1] | low_mask[1][0]) - 1)));
+    const bool has_low02 = (low_mask[0][2] && low_mask[2][0] && ((low_mask[0][2] | low_mask[2][0]) & ((low_mask[0][2] | low_mask[2][0]) - 1)));
+    const bool has_low12 = (low_mask[1][2] && low_mask[2][1] && ((low_mask[1][2] | low_mask[2][1]) & ((low_mask[1][2] | low_mask[2][1]) - 1)));
+    const bool has_cw = low_mask[0][1] && low_mask[1][2] && low_mask[2][0];
+    const bool has_ccw = low_mask[0][2] && low_mask[2][1] && low_mask[1][0];
+    uint8_t active_dragons = 0;
+    for (int d = 0; d < 3; ++d) {
+        const uint8_t m1 = num_over_d[d];
+        const uint8_t m2 = drag_over_d[d];
+        if (m1 && m2) {
+            const uint8_t u = static_cast<uint8_t>(m1 | m2);
+            if (u & static_cast<uint8_t>(u - 1u)) {
+                active_dragons |= static_cast<uint8_t>(1u << d);
+            }
+        }
+    }
+
+    if (!active_dragons && !has_low01 && !has_low02 && !has_low12 && !has_cw && !has_ccw) {
+        return 0;
+    }
+
+    uint8_t adj[8] = {};
+    auto add_bipartite = [&](uint8_t m1, uint8_t m2) {
+        for (uint8_t a_it = m1; a_it; a_it &= static_cast<uint8_t>(a_it - 1u)) {
+            const int a = __builtin_ctz(static_cast<unsigned>(a_it));
+            const uint8_t partners = static_cast<uint8_t>(m2 & ~(1u << a));
+            if (partners) {
+                adj[a] |= partners;
+                for (uint8_t b_it = partners; b_it; b_it &= static_cast<uint8_t>(b_it - 1u)) {
+                    const int b = __builtin_ctz(static_cast<unsigned>(b_it));
+                    adj[b] |= static_cast<uint8_t>(1u << a);
+                }
+            }
+        }
+    };
+
+    if (has_low01) add_bipartite(low_mask[0][1], low_mask[1][0]);
+    if (has_low02) add_bipartite(low_mask[0][2], low_mask[2][0]);
+    if (has_low12) add_bipartite(low_mask[1][2], low_mask[2][1]);
+
+    if (active_dragons) {
+        for (int d = 0; d < 3; ++d) {
+            if (!(active_dragons & (1u << d))) continue;
+            const uint8_t dc = static_cast<uint8_t>(CARD_WORD_FIRST + d);
+            const uint8_t m1 = num_over_d[d];
+            const uint8_t m2 = drag_over_d[d];
+            uint8_t max_above[8][3] = {};
+            uint8_t max_above_any[8] = {};
+            for (uint8_t a_it = m1; a_it; a_it &= static_cast<uint8_t>(a_it - 1u)) {
+                const int a = __builtin_ctz(static_cast<unsigned>(a_it));
+                const uint8_t l = s.len[a];
+                for (uint8_t i = 1; i < l; ++i) {
+                    if (s.cols[a][i - 1] == dc && is_number(s.cols[a][i])) {
+                        const uint8_t card = s.cols[a][i];
+                        const uint8_t su = CARD_SUIT[card];
+                        const uint8_t rk = CARD_RANK[card];
+                        if (rk > max_above[a][su]) max_above[a][su] = rk;
+                        if (rk > max_above_any[a]) max_above_any[a] = rk;
+                    }
+                }
+            }
+            uint8_t inv_below[8][3] = {};
+            uint8_t inv_below_any[8] = {};
+            for (uint8_t b_it = m2; b_it; b_it &= static_cast<uint8_t>(b_it - 1u)) {
+                const int b = __builtin_ctz(static_cast<unsigned>(b_it));
+                const uint8_t l = s.len[b];
+                for (uint8_t i = 1; i < l; ++i) {
+                    if (s.cols[b][i] == dc && is_number(s.cols[b][i - 1])) {
+                        const uint8_t card = s.cols[b][i - 1];
+                        const uint8_t su = CARD_SUIT[card];
+                        const uint8_t inv = static_cast<uint8_t>(10u - CARD_RANK[card]);
+                        if (inv > inv_below[b][su]) inv_below[b][su] = inv;
+                        if (inv > inv_below_any[b]) inv_below_any[b] = inv;
+                    }
+                }
+            }
+            for (uint8_t a_it = m1; a_it; a_it &= static_cast<uint8_t>(a_it - 1u)) {
+                const int a = __builtin_ctz(static_cast<unsigned>(a_it));
+                const uint8_t ma_any = max_above_any[a];
+                const uint8_t ma0 = max_above[a][0];
+                const uint8_t ma1 = max_above[a][1];
+                const uint8_t ma2 = max_above[a][2];
+                for (uint8_t b_it = static_cast<uint8_t>(m2 & ~(1u << a)); b_it;
+                     b_it &= static_cast<uint8_t>(b_it - 1u)) {
+                    const int b = __builtin_ctz(static_cast<unsigned>(b_it));
+                    if (adj[a] & (1u << b)) continue;
+                    if ((ma_any > 2 && ma_any + inv_below_any[b] > 10) ||
+                        (ma0 + inv_below[b][0] > 10) ||
+                        (ma1 + inv_below[b][1] > 10) ||
+                        (ma2 + inv_below[b][2] > 10)) {
+                        adj[a] |= static_cast<uint8_t>(1u << b);
+                        adj[b] |= static_cast<uint8_t>(1u << a);
+                    }
+                }
+            }
+        }
+    }
+
+    uint8_t active_mask = 0;
+    for (int c = 0; c < 8; ++c) {
+        if (adj[c]) active_mask |= static_cast<uint8_t>(1u << c);
+    }
+
+    if (!has_cw && !has_ccw) {
+        if (!active_mask) return 0;
+        if (__builtin_popcount(static_cast<unsigned>(active_mask)) <= 3) return 1;
+        return fast_max_matching_8(active_mask, adj);
+    }
+
+    uint8_t tris[56];
+    int n_tris = 0;
+    uint8_t tri_union = 0;
+    auto add_triples = [&](uint8_t m0, uint8_t m1, uint8_t m2) {
+        for (uint8_t a_it = m0; a_it; a_it &= static_cast<uint8_t>(a_it - 1u)) {
+            const int a = __builtin_ctz(static_cast<unsigned>(a_it));
+            const uint8_t abit = static_cast<uint8_t>(1u << a);
+            for (uint8_t b_it = static_cast<uint8_t>(m1 & ~abit); b_it;
+                 b_it &= static_cast<uint8_t>(b_it - 1u)) {
+                const int b = __builtin_ctz(static_cast<unsigned>(b_it));
+                const uint8_t bbit = static_cast<uint8_t>(1u << b);
+                const uint8_t ab = static_cast<uint8_t>(abit | bbit);
+                for (uint8_t c_it = static_cast<uint8_t>(m2 & ~ab); c_it;
+                     c_it &= static_cast<uint8_t>(c_it - 1u)) {
+                    const int c = __builtin_ctz(static_cast<unsigned>(c_it));
+                    const uint8_t cbit = static_cast<uint8_t>(1u << c);
+                    if ((adj[a] & (bbit | cbit)) || (adj[b] & cbit)) continue;
+                    const uint8_t tm = static_cast<uint8_t>(ab | cbit);
+                    bool dup = false;
+                    for (int k = 0; k < n_tris; ++k) {
+                        if (tris[k] == tm) { dup = true; break; }
+                    }
+                    if (!dup) {
+                        tris[n_tris++] = tm;
+                        tri_union |= tm;
+                    }
+                }
+            }
+        }
+    };
+    if (has_cw) add_triples(low_mask[0][1], low_mask[1][2], low_mask[2][0]);
+    if (has_ccw) add_triples(low_mask[0][2], low_mask[2][1], low_mask[1][0]);
+
+    const uint8_t full_mask = static_cast<uint8_t>(active_mask | tri_union);
+    if (!full_mask) return 0;
+    if (n_tris == 0) {
+        if (__builtin_popcount(static_cast<unsigned>(active_mask)) <= 3) return 1;
+        return fast_max_matching_8(active_mask, adj);
+    }
+    return fast_max_ring_pack_8(full_mask, adj, tris, n_tris);
+}
+
+// Provably admissible AND consistent lower bound h_lb(s) <= d*(s),
+// formally verified in Lean 4 (shenzhenIO/lean/Shenzhen/DeadlockBound.lean):
+//   - fastLowerBound_with_fallback_consistent & fastLowerBound_with_fallback_admissible:
+//     max(maxRingPackBound(s), base(s) + static_no_reducing_move(s)).
+// If `base >= cutoff`, returns `base` immediately (caller already prunes at `>= cutoff`).
+inline int fast_lower_bound(const FastState& s, int cutoff = 1000) {
     int total = 0;
     uint8_t dragon_present = 0;
+    uint8_t exposed_words[3] = {0, 0, 0};
+    uint16_t suit_mask[3] = {0, 0, 0};
+    uint8_t col_tops[8] = {};
+    uint8_t flagged_top_bot[8] = {};
+    uint8_t flagged_top_len[8] = {};
+    int n_flagged_tops = 0;
+    uint8_t uncharged_ge2_mask = 0;
+    bool has_empty_col = false;
+    bool has_empty_free = false;
+    uint8_t free_word_mask = 0;
     const int floor_limit = s.live ? 2 : 0;
     bool has_cards = false;
 
     for (int c = 0; c < 8; ++c) {
         const uint8_t l = s.len[c];
-        if (l == 0) continue;
+        if (l == 0) {
+            has_empty_col = true;
+            continue;
+        }
         has_cards = true;
+        const uint8_t top = s.cols[c][l - 1];
+        col_tops[c] = top;
+        if (is_word(top)) ++exposed_words[top - CARD_WORD_FIRST];
+
+        int col_runs = 0;
         int lowest_suit[3] = {10, 10, 10};
         int lowest_any = 10;
         uint8_t dragon_below = 0;
         bool must_move = false;
+        uint8_t run_start = 0;
 
         for (uint8_t i = 0; i < l; ++i) {
             const uint8_t card = s.cols[c][i];
             if (i > 0 && !can_stack(card, s.cols[c][i - 1])) {
-                total += must_move;
+                col_runs += must_move;
                 must_move = false;
+                run_start = i;
             }
             if (is_number(card)) {
                 const uint8_t su = CARD_SUIT[card];
                 const int rk = CARD_RANK[card];
+                suit_mask[su] |= CARD_RANK_BIT[card];
                 const int any_thresh = lowest_any > floor_limit ? lowest_any : floor_limit;
                 if (rk > lowest_suit[su] || rk > any_thresh) {
                     must_move = true;
@@ -575,21 +1132,100 @@ inline int fast_lower_bound(const FastState& s) {
                 dragon_below |= bit;
             }
         }
-        total += must_move;
+        if (must_move) {
+            ++col_runs;
+            flagged_top_bot[n_flagged_tops] = s.cols[c][run_start];
+            flagged_top_len[n_flagged_tops] = static_cast<uint8_t>(l - run_start);
+            ++n_flagged_tops;
+        }
+        total += col_runs;
+        if (col_runs == 0 && l >= 2) {
+            uncharged_ge2_mask |= static_cast<uint8_t>(1u << c);
+        }
     }
 
     for (int j = 0; j < 3; ++j) {
         const uint8_t card = s.free[j];
-        if (card != CARD_EMPTY && card != CARD_USED) {
+        if (card == CARD_EMPTY) {
+            has_empty_free = true;
+        } else if (card != CARD_USED) {
             has_cards = true;
             if (is_word(card)) {
-                dragon_present |= static_cast<uint8_t>(1u << (card - CARD_WORD_FIRST));
+                const uint8_t w = static_cast<uint8_t>(card - CARD_WORD_FIRST);
+                const uint8_t bit = static_cast<uint8_t>(1u << w);
+                dragon_present |= bit;
+                free_word_mask |= bit;
+                ++exposed_words[w];
+            } else if (is_number(card)) {
+                suit_mask[CARD_SUIT[card]] |= CARD_RANK_BIT[card];
             }
         }
     }
 
+    if (!has_cards) return 0;
+
     total += __builtin_popcount(static_cast<unsigned>(dragon_present));
-    if (total == 0 && has_cards) total = 1;
+    if (total >= cutoff) return total;
+
+    // Exact column-disjoint ring packing over uncharged columns (certified consistent in Lean).
+    if (uncharged_ge2_mask & static_cast<uint8_t>(uncharged_ge2_mask - 1u)) {
+        const int extra_rings = fast_extra_ring_pack_bound(s, uncharged_ge2_mask);
+        if (extra_rings > 0) {
+            return total + extra_rings;
+        }
+    }
+
+    // Fallback (+1): check if ANY legal manual action could possibly reduce `total`.
+    // 1. A ready dragon collection reduces dragon_present by 1.
+    bool can_reduce = false;
+    for (int w = 0; w < 3; ++w) {
+        if (exposed_words[w] == 4 && (has_empty_free || (free_word_mask & (1u << w)))) {
+            can_reduce = true;
+            break;
+        }
+    }
+    // 2. A flagged topmost run can only reduce R(s) if its bottom card can legally leave its column.
+    if (!can_reduce && n_flagged_tops > 0) {
+        if (has_empty_col) {
+            can_reduce = true;
+        } else {
+            int lowest[3] = {0, 0, 0};
+            bool lowest_ready = false;
+            for (int k = 0; k < n_flagged_tops && !can_reduce; ++k) {
+                const uint8_t bot = flagged_top_bot[k];
+                const uint8_t rlen = flagged_top_len[k];
+                if (rlen == 1) {
+                    if (has_empty_free) {
+                        can_reduce = true;
+                        break;
+                    }
+                    if (s.live && is_number(bot)) {
+                        if (!lowest_ready) {
+                            lowest[0] = lowest_from_mask(suit_mask[0]);
+                            lowest[1] = lowest_from_mask(suit_mask[1]);
+                            lowest[2] = lowest_from_mask(suit_mask[2]);
+                            lowest_ready = true;
+                        }
+                        if (CARD_RANK[bot] == lowest[CARD_SUIT[bot]]) {
+                            can_reduce = true;
+                            break;
+                        }
+                    }
+                }
+                // Check if `bot` can stack onto any column top (cannot stack on its own col top).
+                if (is_number(bot)) {
+                    for (int c = 0; c < 8; ++c) {
+                        if (col_tops[c] != 0 && can_stack(bot, col_tops[c])) {
+                            can_reduce = true;
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if (!can_reduce) ++total;
     return total;
 }
 

@@ -1,0 +1,7 @@
+name = "Shenzhen"
+defaultTargets = ["Shenzhen"]
+
+[[lean_lib]]
+name = "Shenzhen"
+roots = ["ShenzhenRules", "RouteOptimality"]
+globs = ["Shenzhen.+", "ShenzhenRules", "RouteOptimality"]

@@ -138,6 +138,7 @@ DRAG_POINTS = 1
 CONSERVATIVE_DRAG = (8, 0.020, 0.016, 0.032)
 VERIFY_STABILITY = 0.40
 MATCHED_DRAG_STABILITY = 0.225
+FIRST_COLLECT_MATCH_STABILITY = 0.10
 UNCHANGED_BOARD_TIMEOUT = 0.80
 PREDICTED_VERIFICATION = True
 
@@ -158,7 +159,7 @@ def add_replay_timing_arguments(parser):
     parser.add_argument("--min-release-gap-ms", type=milliseconds, default=ReplayTiming.min_release_gap_ms,
                         help="minimum time from releasing the mouse to the next press (default: %(default)s ms)")
     parser.add_argument("--confirm-stable-ms", type=milliseconds, default=ReplayTiming.confirm_stable_ms,
-                        help="wait this long after an exact board match, then check again (default: %(default)s ms, no recheck)")
+                        help="minimum wait for an extra check after an exact board match (default: %(default)s ms)")
 
 
 class ForegroundGame:
@@ -448,6 +449,7 @@ def wait_for_effect(game, before, intended, move, timeout=7, stop=None, *, timin
     stable_window = VERIFY_STABILITY
     poll_interval = 0.10
     next_delay = initial_delay
+    frames = 0
     if timing is not None:
         timing.update(frames=0, capture_ms=0.0, recognition_ms=0.0,
                       automatic_cards=automatic_cards, first_probe_ms=initial_delay * 1000)
@@ -466,8 +468,9 @@ def wait_for_effect(game, before, intended, move, timeout=7, stop=None, *, timin
         capture_started = time.monotonic()
         frame = game.frame()
         recognition_started = time.monotonic()
+        frames += 1
         if timing is not None:
-            timing["frames"] += 1
+            timing["frames"] = frames
             timing["capture_ms"] += (recognition_started - capture_started) * 1000
         try:
             observed = recognize(frame, allow_empty=True)
@@ -501,19 +504,22 @@ def wait_for_effect(game, before, intended, move, timeout=7, stop=None, *, timin
                     timing["finish_observed"] = "cleared"
                 return observed
             now = time.monotonic()
-            if observed == steady:
-                if timing is not None:
-                    timing.setdefault("full_match_ms", (now - started) * 1000)
-                if PREDICTED_VERIFICATION and not confirm_stable_ms:
-                    return observed
+            exact_match = observed == steady
+            if exact_match and timing is not None:
+                timing.setdefault("full_match_ms", (now - started) * 1000)
             if observed != previous:
                 stable_since = now
-                if observed == steady and PREDICTED_VERIFICATION:
+                if exact_match and PREDICTED_VERIFICATION:
                     stable_window = confirm_stable_ms / 1000
+                    if not matching_drag and frames == 1:
+                        # Collected cards can look settled before the game accepts input again.
+                        stable_window = max(stable_window, FIRST_COLLECT_MATCH_STABILITY)
+                        if timing is not None:
+                            timing["collect_recheck_ms"] = stable_window * 1000
                 else:
-                    stable_window = MATCHED_DRAG_STABILITY if matching_drag and observed == steady else VERIFY_STABILITY
-            elif now - stable_since >= stable_window:
-                if timing is not None:
+                    stable_window = MATCHED_DRAG_STABILITY if matching_drag and exact_match else VERIFY_STABILITY
+            if now - stable_since >= stable_window:
+                if timing is not None and stable_window:
                     timing["stable_ms"] = (now - stable_since) * 1000
                 return observed
             previous = observed

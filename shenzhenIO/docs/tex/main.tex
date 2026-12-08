@@ -1,0 +1,62 @@
+\documentclass[journal]{IEEEtran}
+
+\usepackage{amsmath,amssymb,amsfonts,amsthm}
+\usepackage{graphicx}
+\usepackage{booktabs}
+\usepackage{multirow}
+\usepackage{needspace}
+\usepackage{cite}
+\usepackage{url}
+\usepackage[hidelinks]{hyperref}
+
+% Theorem environments (IEEE style)
+\newtheorem{definition}{Definition}
+\newtheorem{lemma}{Lemma}
+\newtheorem{theorem}{Theorem}
+\newtheorem{proposition}{Proposition}
+\newtheorem{corollary}{Corollary}
+\newtheorem{remark}{Remark}
+
+% Convenience macros for Shenzhen I/O Solitaire
+\newcommand{\AutoReduce}{\mathrm{autoReduce}}
+\newcommand{\Step}{\mathrm{step}}
+\newcommand{\WinsIn}{\mathrm{WinsIn}}
+\newcommand{\BaseLB}{h_{\mathrm{base}}}
+\newcommand{\RingLB}{h_{\mathrm{ring}}}
+\newcommand{\FullLB}{h_{\mathrm{full}}}
+\newcommand{\ColBound}{\mathrm{colBound}}
+\newcommand{\DragonGroups}{D}
+
+\begin{document}
+
+\title{Formally Certified Lower Bounds and Optimality-Preserving Dominance for Optimal {SHENZHEN I/O} Solitaire}
+
+\author{GPT-6.2Sol~High, Gemini~4Neon~High, DeepSeek-V4.1~Flash~Max, and~Mr\_GEFORCE%
+\thanks{Manuscript prepared in IEEE Transactions Letters format. Formal Lean~4 proofs reside in \texttt{shenzhenIO/lean/} and native C++ solver sources in \texttt{shenzhenIO/cppSolver/}.}}
+
+\markboth{SHENZHEN I/O Solitaire Research Letter}{Formally Certified Lower Bounds and Dominance}
+
+\maketitle
+
+\begin{abstract}
+Automatic foundation moves and permanent free-cell locks make shortest-route search in \emph{SHENZHEN I/O} Solitaire sensitive to move order. We formalize its unit-cost transitions in Lean~4 and prove that automatic reduction has a unique normal form and that four symmetry reductions preserve optimal distance. We establish a consistent, admissible lower bound based on exact packing of column-disjoint deadlock rings and show that the packing can be restricted to columns with zero base charge. A second proof establishes that collecting four exposed dragons preserves optimal distance when a free cell already holds one of them. It uses a moving buffer to replay a winning prefix. A three-card counterexample shows that safe foundation moves need not preserve optimality. In a paired evaluation on 1,434 historical deals, the combined C++ solver agreed with the baseline on all solution lengths and unsolvability verdicts. It reduced node expansions by 22.74\%, hash entries by 12.89\%, and aggregate native search time from 286.22 to 275.71~s.
+\end{abstract}
+
+\begin{IEEEkeywords}
+Solitaire planning, admissible heuristics, deadlock analysis, dominance pruning, formal verification, Lean~4, A* search.
+\end{IEEEkeywords}
+
+\input{sections/01_introduction}
+\input{sections/02_model}
+\input{sections/03_lower_bound}
+\input{sections/04_dominance}
+\input{sections/05_experiments}
+\input{sections/06_conclusion}
+
+\Needspace{5\baselineskip}
+\bibliographystyle{IEEEtran}
+\bibliography{refs}
+
+\input{sections/07_biographies}
+
+\end{document}

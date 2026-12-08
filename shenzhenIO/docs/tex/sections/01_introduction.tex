@@ -1,0 +1,15 @@
+\section{Introduction}
+\label{sec:intro}
+
+An optimal solver for a full-information patience game must account for the order in which cards are uncovered as well as the number of moves used to uncover them. Generalized FreeCell is a standard example of the resulting planning difficulty~\cite{helmert2003complexity}. Paul and Helmert~\cite{paul2016optimal} use deadlock cycles to strengthen an admissible heuristic for optimal solitaire search. Blake and Gent~\cite{blake2026winnability} study a different objective, deciding winnability, and prove conditions under which building to foundation can be prioritized. For minimum-cost search, dominance must preserve a shortest route, while heuristic consistency keeps $f=g+h$ nondecreasing along search edges~\cite{hart1968formal}.
+
+In \emph{SHENZHEN I/O} Solitaire (Fig.~\ref{fig:game_board}), automatic foundation moves cost zero, while collecting a set of four identical dragons costs one move and permanently locks a free cell. A collection can therefore remove a blocker and alter the storage available to later moves. Likewise, sending a card home manually may pay for a move that would later occur automatically. These interactions make both the cost of a deadlock and the effect of a forced action depend on the same state-transition semantics.
+
+\begin{figure}[!t]
+\centering
+\includegraphics[width=\columnwidth]{figures/game_board.png}
+\caption{In-game layout of \emph{SHENZHEN I/O} Solitaire showing the three free cells (top left), three dragon collection buttons and flower slot (top center), three suit foundations (top right), and eight tableau columns (bottom).}
+\label{fig:game_board}
+\end{figure}
+
+We formalize these semantics in Lean~4~\cite{demoura2021lean4}. The formalization establishes a unique automatic normal form and justifies four move-generation reductions under relabeling. We then prove consistency and admissibility for exact packing of column-disjoint deadlock certificates, and derive an equivalent cardinality problem for the native evaluator. Finally, we prove an occupied-slot dragon-collection dominance rule and give a three-card counterexample to the corresponding claim for safe foundation moves. A paired evaluation on 1,434 historical deals measures the combined effect of these results in a two-phase C++ solver.

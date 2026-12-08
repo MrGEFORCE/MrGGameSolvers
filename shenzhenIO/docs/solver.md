@@ -1,6 +1,6 @@
 # 求解器原理、数据结构与数据口径
 
-本文系统说明 SHENZHEN I/O 纸牌求解器的规则建模、核心数据结构、最优解证明算法以及生产版与离线研究版的口径差异。若关注未来百万级牌局的 GPU 加速方案，见独立文档 [CUDA 并行加速设计方案](cuda_plan.md)。
+本文系统说明 SHENZHEN I/O 纸牌求解器的规则建模、核心数据结构、最优解证明算法以及生产版与离线研究版的口径差异。若关注未来百万级牌局的 GPU 加速方案，见 [CUDA 并行加速设计方案](cuda_plan.md)；若关注复杂度文献、熵/NN 视角、死锁与支配剪枝理论及 Lean 4 形式化任务清单，见 [数学结构调研](math_research.md) 与 [Lean 攻关任务书](lean_tasks.md)。
 
 ---
 
@@ -156,12 +156,14 @@ $$h_{\text{lb}}(s) = \begin{cases} 0, & s \text{ 为终局} \\ \max\big(1,\; D(s
 
 新版求解器统一采用两阶段架构（[fast_optimal_search.inc](../cppSolver/fast_optimal_search.inc)）：
 
-### 阶段 1：快速首解 / 无解判定（`fast_first_search`）
-- 沿用经验证的启发式 `fast_first_heuristic`（考虑剩余牌、暂存格、露出/就绪字牌、全局最小牌暴露与阻塞牌组），配合 `FastState`、`FlatDepthTable` 与 `fast_blocked_without_buffer`。
-- 单线程启动，超过 **10 ms** 且队列足够分支时切换至 `max(1, 逻辑 CPU 数 − 2)` 线程的多队列工作窃取并行。
+### 阶段 1：快速可解性判定与上界求解（`fast_first_search`）
+- 面向**快速判有无解**（仅保可解性、不要求最短），在 `fast_reduce_winnable` 单趟归约中融合了两项严格保可解的 Type-1 静默提交（源自 Blake & Gent 2026 Theorem 1）：
+  1. 实时规则且 `min_low >= 2` 时，暴露且 `rank == lowest[suit] && rank <= min_low + 1` 的数字牌直接静默送 `home`（因异色 `rank - 1` 露出即会被 `auto_reduce` 吸走，永不可能叠在其上）；
+  2. 4 张同类字牌全暴露且至少 1 张已在暂存格中时，直接静默 `Collect`（可用空暂存格数不减反增）。
+- 入口及子状态入队前立即调用 `fast_blocked_without_buffer` 裁掉 0-buffer 死局；单线程启动，超过 **10 ms** 且队列足够分支时切换至 `max(1, 逻辑 CPU 数 − 2)` 线程工作窃取并行。
 - 作用：
-  1. 绝大多数有解局在 **< 1 ms** 内拿到合法路线与初始步数上界 $U$；
-  2. 无解局直接穷尽并返回 `NO_SOLUTION`（无需进入阶段 2）。
+  1. 无解局直接穷尽并返回 `NO_SOLUTION`（绝不进入阶段 2）；
+  2. 有解局通常在 **< 1 ms** 内确认可解，并产出 100% 合法的兜底路线与初始上界 $U$ 交给阶段 2（阶段 2 在原始无非最优提交的规则下从零证明严格最短路）。
 
 ### 阶段 2：`(f, g)` 分层同步 A* 最优证明（`fast_prove_optimal`）
 - 若 $h_{\text{lb}}(\text{initial}) \ge U$，首解当即完成最优性证明，阶段 2 零展开返回。

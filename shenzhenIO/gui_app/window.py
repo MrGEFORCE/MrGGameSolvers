@@ -119,7 +119,7 @@ class Histogram(QWidget):
         super().__init__()
         self.summary = Summary()
         self.setMinimumWidth(280)
-        self.setFixedHeight(93)
+        self.setFixedHeight(104)
 
     def show_summary(self, summary):
         self.summary = summary
@@ -133,11 +133,12 @@ class Histogram(QWidget):
         painter.setPen(QColor("#49665b"))
         painter.setFont(QFont("Microsoft YaHei UI", 9))
         painter.drawText(QPointF(0, 13), "首解耗时分布 · ms")
-        left, top, bottom = 27.0, 22.0, 72.0
-        width = self.width() - left - 14
-        height = bottom - top
         maximum = max(self.summary.buckets, default=0)
         painter.setFont(QFont("Consolas", 8))
+        metrics = painter.fontMetrics()
+        left, top, bottom = max(27.0, metrics.horizontalAdvance(str(maximum)) + 8), 22.0, 72.0
+        width = self.width() - left - 14
+        height = bottom - top
         painter.drawText(QRectF(0, top - 5, left - 5, 12), Qt.AlignmentFlag.AlignRight, str(maximum))
         painter.drawText(QRectF(0, bottom - 6, left - 5, 12), Qt.AlignmentFlag.AlignRight, "0")
         painter.setPen(QColor("#dce7df"))
@@ -153,10 +154,12 @@ class Histogram(QWidget):
                 painter.fillRect(QRectF(left + stride * i + 2, bottom - bar_height,
                                         stride - 4, bar_height), QColor("#397c63"))
         painter.setPen(QColor("#49665b"))
-        for i, bound in enumerate(EDGES_MS, 1):
+        ticks = [f"{bound:g}" for bound in EDGES_MS]
+        stagger = max(map(metrics.horizontalAdvance, ticks)) + 3 > stride
+        for i, tick_label in enumerate(ticks, 1):
             tick = left + stride * i
-            painter.drawText(QRectF(tick - 20, bottom + 4, 40, 14), Qt.AlignmentFlag.AlignHCenter,
-                             str(bound))
+            y = bottom + 4 + (i - 1) % 2 * 12 if stagger else bottom + 4
+            painter.drawText(QRectF(tick - 20, y, 40, 14), Qt.AlignmentFlag.AlignHCenter, tick_label)
 
 
 class DealStatistics:
@@ -227,54 +230,106 @@ class SolutionList(QTreeWidget):
     def __init__(self):
         super().__init__()
         self.setObjectName("solutions")
-        self.setHeaderLabels(("步数", "累计哈希条目", "峰值内存", "累计耗时", "时间增量"))
+        self.setHeaderLabels(("阶段 / 步数", "累计哈希条目", "峰值内存", "累计耗时", "阶段耗时"))
         self.setRootIsDecorated(False)
         self.setUniformRowHeights(True)
         self.setAlternatingRowColors(True)
         self.header().setSectionResizeMode(QHeaderView.ResizeMode.Stretch)
         self.header().setSectionResizeMode(0, QHeaderView.ResizeMode.ResizeToContents)
-        self.setToolTip("按发现顺序显示刷新最短纪录的路线。哈希累计两阶段，跨阶段可能包含相同牌面。"
-                        "内存为截至找到该路线的进程峰值，耗时从本次求解开始计算。时间增量从上一条解算起。")
+        self.setToolTip("第 1 行显示可解性判别结果，第 2 行显示预算内求得的最优解（或超时兜底解）。"
+                        "哈希累计两阶段，内存为截至该阶段的进程峰值，耗时从本次求解开始计算。")
 
     def add_result(self, solutions, exhausted_phase):
         if self.topLevelItemCount() and (solutions or exhausted_phase):
             self.add_note("重新求解剩余牌面")
-        previous_elapsed = None
-        last_row = None
-        last_steps = None
-        for item in solutions:
-            delta = "—" if previous_elapsed is None else f"+{item.elapsed_ms - previous_elapsed:.2f} ms"
-            row = QTreeWidgetItem((
-                display_count(item.steps), display_count(item.hash_entries),
-                display_memory(item.peak_memory_bytes), display_ms(item.elapsed_ms), delta,
+        if not solutions:
+            if exhausted_phase == ExhaustedPhase.FIRST:
+                self.add_note("判别器：无解（搜索空间已穷尽）", color="#9e3a2b", bold=True)
+            return
+
+        judge = solutions[0]
+        judge_row = QTreeWidgetItem((
+            "判别器：有解",
+            display_count(judge.hash_entries),
+            display_memory(judge.peak_memory_bytes),
+            display_ms(judge.elapsed_ms),
+            "—",
+        ))
+        self._style_row(
+            judge_row,
+            fg="#36594c",
+            tooltip=f"可解性判定通过（顺手保留兜底上界 {display_count(judge.steps)} 步）",
+        )
+        self.addTopLevelItem(judge_row)
+
+        best = solutions[-1]
+        if exhausted_phase == ExhaustedPhase.REFINEMENT:
+            delta = (
+                "已达下界"
+                if len(solutions) == 1
+                else f"+{best.elapsed_ms - judge.elapsed_ms:.2f} ms"
+            )
+            opt_row = QTreeWidgetItem((
+                f"{display_count(best.steps)} 步 ★ 最优",
+                display_count(best.hash_entries),
+                display_memory(best.peak_memory_bytes),
+                display_ms(best.elapsed_ms),
+                delta,
             ))
-            self.addTopLevelItem(row)
-            last_row = row
-            last_steps = item.steps
-            previous_elapsed = item.elapsed_ms
-        if exhausted_phase == ExhaustedPhase.REFINEMENT and last_row is not None:
-            self._highlight_optimal(last_row, last_steps)
-        if exhausted_phase == ExhaustedPhase.FIRST:
-            self.add_note("首轮搜索已穷尽，未找到解。")
-        elif exhausted_phase == ExhaustedPhase.REFINEMENT:
-            self.add_note("加时搜索已穷尽，当前路线已是最短。", color="#146347")
+            self._style_row(
+                opt_row,
+                bg="#d4f2e2",
+                fg="#0f5132",
+                bold=True,
+                tooltip="已在预算内穷尽证明为全局最优解",
+            )
+            self.addTopLevelItem(opt_row)
+        else:
+            delta = (
+                "预算内未证最优"
+                if len(solutions) == 1
+                else f"+{best.elapsed_ms - judge.elapsed_ms:.2f} ms"
+            )
+            fallback_row = QTreeWidgetItem((
+                f"{display_count(best.steps)} 步（兜底解）",
+                display_count(best.hash_entries),
+                display_memory(best.peak_memory_bytes),
+                display_ms(best.elapsed_ms),
+                delta,
+            ))
+            self._style_row(
+                fallback_row,
+                bg="#fdf3e3",
+                fg="#8a4b16",
+                bold=True,
+                tooltip="预算内尚未完成最优性证明，暂使用当前最短合法路线执行",
+            )
+            self.addTopLevelItem(fallback_row)
 
-    def _highlight_optimal(self, row, steps):
-        row.setText(0, f"{display_count(steps)} ★ 最优")
-        bg = QBrush(QColor("#d4f2e2"))
-        fg = QBrush(QColor("#0f5132"))
-        bold = QFont(self.font())
-        bold.setBold(True)
+    def _style_row(self, row, *, bg=None, fg=None, bold=False, tooltip=None):
+        bg_brush = QBrush(QColor(bg)) if bg else None
+        fg_brush = QBrush(QColor(fg)) if fg else None
+        font = QFont(self.font())
+        if bold:
+            font.setBold(True)
         for col in range(self.columnCount()):
-            row.setBackground(col, bg)
-            row.setForeground(col, fg)
-            row.setFont(col, bold)
-            row.setToolTip(col, "已在预算内穷尽证明为全局最优解")
+            if bg_brush is not None:
+                row.setBackground(col, bg_brush)
+            if fg_brush is not None:
+                row.setForeground(col, fg_brush)
+            if bold:
+                row.setFont(col, font)
+            if tooltip:
+                row.setToolTip(col, tooltip)
 
-    def add_note(self, text, *, color=None):
+    def add_note(self, text, *, color=None, bold=False):
         item = QTreeWidgetItem((text,))
         if color:
             item.setForeground(0, QBrush(QColor(color)))
+        if bold:
+            font = QFont(self.font())
+            font.setBold(True)
+            item.setFont(0, font)
         self.addTopLevelItem(item)
         item.setFirstColumnSpanned(True)
 
@@ -522,7 +577,7 @@ class Window(QMainWindow):
         self.recognition.setLineWrapMode(QPlainTextEdit.LineWrapMode.NoWrap)
         self.recognition.setPlaceholderText("开始后显示本局的 input.txt 文本")
         recognize_layout.addWidget(self.recognition, 1)
-        recognize_layout.addWidget(label("找到的解", "heading"))
+        recognize_layout.addWidget(label("求解结果", "heading"))
         self.solutions = SolutionList()
         self.solutions.setMinimumHeight(100)
         recognize_layout.addWidget(self.solutions, 2)

@@ -46,7 +46,7 @@ python gui.py --min-release-gap-ms 280 --confirm-stable-ms 40
 ```
 
 - `--min-release-gap-ms` 设置松开鼠标到下一次按下的最短间隔。截图和识别已经用掉的时间计入间隔，只等待不足的部分。
-- `--confirm-stable-ms` 设置实际牌面首次完全符合预测后，等待多久再截图复核。填 `0` 时在首次完全匹配后确认。
+- `--confirm-stable-ms` 设置实际牌面首次完全符合预测后，等待多久再截图复核。填 `0` 时通常在首次完全匹配后确认。收字牌后若第一帧就完全匹配且本局仍需继续，至少等 **100 ms** 再截图复核。回放日志以 `collect_recheck_ms` 记录这次复核的等待值。
 
 两个参数均为非负整数，单位为毫秒，默认分别为 `260` 和 `0`。换参数时退出并用新命令启动助手。识别与回放 CLI 也支持这两个参数。GUI 日志里的 `session_start.replay_timing` 保存本轮参数，`step_verified.timing.release_to_press_ms` 保存相邻操作间的实测值。
 

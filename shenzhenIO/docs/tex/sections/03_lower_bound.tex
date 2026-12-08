@@ -1,0 +1,72 @@
+\section{Certified Consistent Lower Bounds}
+\label{sec:lower_bound}
+
+\subsection{Column Runs and Dragon Groups}
+
+For the suffix $L$ strictly below a numeric card $(u,k)$, let $\ell_v(L)$ be the least rank of suit $v$ in $L$, with the same sentinel as in Section~\ref{sec:model}. The card is marked by \texttt{marked} if
+\begin{equation}
+k>\ell_u(L)
+\quad\text{or}\quad
+k>\max\{\lambda(s),\min_v\ell_v(L)\}.
+\label{eq:marking}
+\end{equation}
+A dragon is marked if another copy of its type lies below it, and a flower is unmarked. Partition a column into maximal runs using \texttt{canStack}; singletons are allowed. The bottom-up recurrence \texttt{forcedRuns} counts each run containing a mark once. With $\ColBound(s,c)$ denoting this count in column $c$ and $D(s)$ the number of remaining dragon types, the raw base bound is
+\begin{equation}
+\label{eq:base_lb}
+\BaseLB(s)=D(s)+\sum_{c=0}^{7}\ColBound(s,c).
+\end{equation}
+
+\begin{theorem}[Base bound]
+\label{thm:base_consistent}
+A successful raw action can decrease \(\BaseLB\) by at most one, and automatic reduction leaves it invariant. The resulting \texttt{fastLowerBound}, which returns zero at a goal and $\max\{1,\BaseLB(s)\}$ otherwise, is consistent and admissible on valid states.
+\end{theorem}
+
+The raw-action proof groups the six actions by their effects. A transfer removes at most one marked run from its source, while prepending cards at its destination cannot lower that column's count. A home move removes a singleton with the same one-unit bound. Four exposed copies of a dragon type exhaust its allowed multiplicity, so collection removes one unit from $D(s)$ and leaves the run counts unchanged. An automatic pop removes no dragon and its card is unmarked by~\eqref{eq:readiness} and~\eqref{eq:marking}. The Lean theorems \texttt{baseLowerBound\_applyAction} and \texttt{autoReduce\_keeps\_base\_bound} compose across one normalized edge. A goal contributes zero, so induction along a winning route yields admissibility. The route proof propagates the dragon multiplicity bound needed by the local accounting.
+
+\subsection{Exact Column-Disjoint Ring Packing}
+
+A \texttt{Cover} records an adjacent upper and lower card in a column. In a \texttt{ClosedRing}, each upper card is blocked by the lower card of some cover in the same certificate. For two numeric cards, \texttt{blocksReady} uses either a smaller rank of the same suit or a lower rank $b$ such that the upper rank exceeds $\max\{2,b\}$. For two dragons it uses equal types, since a buried copy prevents collection. The candidate generator \texttt{allStaticRings} tests pairs and triples of rank-2-over-rank-1 covers and pairs consisting of a numeric card over a dragon and a dragon of the same type over a numeric card. The covers within each candidate must occupy distinct columns and satisfy the closure condition. This adapts deadlock certificates~\cite{paul2016optimal} to both free automatic moves and grouped dragon removals.
+
+Let $\mathcal R(s)$ be the candidate family and $C(r)$ the columns of candidate $r$. A pack $P$ is a subset with pairwise disjoint column sets. The function \texttt{ringPackValue} assigns it the score
+\begin{align}
+V_s(P)&=D(s)+\mathrm{out}(s,P)+|P|,\label{eq:pack_value}\\
+\mathrm{out}(s,P)&=\sum_{c\notin\bigcup_{r\in P}C(r)}\ColBound(s,c).
+\end{align}
+This reserves the columns of each chosen ring for its one-move charge. The reference bound \(\RingLB(s)=\max_P V_s(P)\) includes the empty pack and maximizes over all disjoint candidate packs. Fig.~\ref{fig:ring_packing} illustrates how exact packing strictly improves on greedy selection when candidate rings share columns.
+
+\begin{figure*}[!t]
+\centering
+\includegraphics[width=0.96\textwidth]{figures/fig_ring_packing.pdf}
+\caption{Exact column-disjoint deadlock-ring packing on \texttt{OverlappingRings} (\texttt{Examples.lean}). (a)~Three mixed dragon--number candidate rings span columns $\{c_3,c_0\}$, $\{c_0,c_1\}$, and $\{c_1,c_2\}$ (each column has zero base run charge; remaining copies reside in auxiliary columns/free cells, giving $\BaseLB=3$). (b)~In the column-conflict graph $P_4$, greedily selecting the middle $\mathsf{zh}$ ring blocks both compatible neighbors ($h=4$), whereas exact maximum matching selects $\{\mathsf{fa},\mathsf{bai}\}$ and raises the consistent bound to $\RingLB=5$.}
+\label{fig:ring_packing}
+\end{figure*}
+
+\begin{theorem}[Ring bound and fallback]
+\label{thm:ring_consistent}
+For any valid $s$ and legal edge $\Step(s,a)=\mathrm{some}(t)$, \(\RingLB(s)\le\RingLB(t)+1\). The ring bound and its maximum with the one-step lookahead bound are both admissible and consistent.
+\end{theorem}
+
+The transport lemma \texttt{step\_keeps\_pack\_or\_pays} carries a pack $P$ across an edge as a surviving subpack $P'$ with $V_s(P)\le V_t(P')+1$. A transfer or home move can discard a ring only if it touches the source column, and at most one ring touches that column. If a ring is discarded, the source run count had been excluded from $V_s(P)$. If no ring is discarded, the only possible loss is one source-run charge. A collection preserves all covers and pays at most one dragon-group charge. Automatic pops preserve the covers and the score components. The retained adjacent pairs remain eligible for enumeration in $t$ by \texttt{retained\_mem\_candidates}. Applying transport to a maximizing $P$ gives $V_t(P')\le\RingLB(t)$ and hence \texttt{maxRingPackBound\_consistent}. The goal has value zero, and the same transport argument gives admissibility by induction.
+
+For the fallback, \texttt{extraLookaheadBound} adds one to \(\BaseLB\) when no legal first action decreases it. When this test succeeds, the extra unit pays for the first move and the successor still has at least the original base charge. Otherwise base consistency suffices. With the same goal and non-goal conventions as the base bound, this yields the consistent \texttt{fastLowerBound\_lookahead}. Taking the maximum with \(\RingLB\) gives \(\FullLB\), implemented in Lean by \texttt{fastLowerBound\_with\_fallback}.
+
+\begin{proposition}[Uncharged-column equivalence]
+\label{prop:uncharged_eq}
+Let $\mathcal R_0(s)$ contain the rings that use only columns of zero run charge. Then
+\begin{equation}
+\RingLB(s)=\BaseLB(s)+
+\max_{P\in\mathrm{Pack}(\mathcal R_0(s))}|P|.
+\end{equation}
+\end{proposition}
+
+\begin{proof}
+For any pack $P$, put $P_0=P\cap\mathcal R_0(s)$. Disjointness gives the second line below. Each discarded ring contributes $1-b_s(r)\le0$, and every restricted pack is feasible in the full family.
+\[
+\begin{aligned}
+b_s(r)&=\sum_{c\in C(r)}\ColBound(s,c),\\
+V_s(P)&=\BaseLB(s)+\sum_{r\in P}(1-b_s(r)),\\
+V_s(P)&\le V_s(P_0)=\BaseLB(s)+|P_0|,\\
+\max_P V_s(P)&=\max_{P\in\mathrm{Pack}(\mathcal R_0(s))} V_s(P).
+\end{aligned}
+\]
+\end{proof}

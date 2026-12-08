@@ -17,3 +17,25 @@ __pycache__/
 /archives/test-images/*
 !/archives/test-images/README.md
 !/archives/legacy-solver-20261208/
+
+# LaTeX build intermediates
+/docs/tex/**/*.aux
+/docs/tex/**/*.bbl
+/docs/tex/**/*.blg
+/docs/tex/**/*.bcf
+/docs/tex/**/*.dvi
+/docs/tex/**/*.fdb_latexmk
+/docs/tex/**/*.fls
+/docs/tex/**/*.lof
+/docs/tex/**/*.log
+/docs/tex/**/*.lot
+/docs/tex/**/*.nav
+/docs/tex/**/*.out
+/docs/tex/**/*.ps
+/docs/tex/**/*.run.xml
+/docs/tex/**/*.snm
+/docs/tex/**/*.synctex.gz
+/docs/tex/**/*.toc
+/docs/tex/**/*.xdv
+/docs/tex/**/*-blx.bib
+/docs/tex/build/

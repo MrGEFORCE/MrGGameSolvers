@@ -31,7 +31,8 @@ class FoundationPointTest(unittest.TestCase):
 
 
 class EffectTimingTest(unittest.TestCase):
-    def verify_move(self, move, *, exact_model=True, predicted=False, automatic=False, confirm_stable_ms=0):
+    def verify_move(self, move, *, exact_model=True, predicted=False, automatic=False, confirm_stable_ms=0,
+                    initially_unchanged=False):
         before = autoplay.Board((("r3",),) + ((),) * 7, (autoplay.EMPTY,) * 3)
         after = autoplay.Board(((), ("r3",)) + ((),) * 6, (autoplay.EMPTY,) * 3)
         intended = (autoplay.Board((("g1",), ("r3",), ("b1",)) + ((),) * 5, after.free)
@@ -46,6 +47,8 @@ class EffectTimingTest(unittest.TestCase):
 
         def recognize(*args, **kwargs):
             clock[0] += 0.06
+            if initially_unchanged and len(sleeps) == 1:
+                return before
             return after
 
         with (
@@ -100,8 +103,16 @@ class EffectTimingTest(unittest.TestCase):
     def test_collect_adds_one_animation_unit_to_the_shared_timer(self):
         timing, sleeps = self.verify_move(("collect", "bai", "free0"), predicted=True, automatic=True)
         self.assertEqual(timing["automatic_cards"], 2)
-        self.assertEqual(timing["frames"], 1)
-        self.assertEqual(sleeps, [0.78])
+        self.assertAlmostEqual(sleeps[0], 0.78)
+        self.assertAlmostEqual(sleeps[1], 0.10)
+        self.assertEqual(timing["frames"], 2)
+        self.assertEqual(timing["collect_recheck_ms"], 100)
+
+    def test_collect_does_not_add_a_recheck_when_first_probe_is_too_early(self):
+        timing, sleeps = self.verify_move(("collect", "bai", "free0"), predicted=True, initially_unchanged=True)
+        self.assertEqual(sleeps, [0.26, 0.10])
+        self.assertEqual(timing["frames"], 2)
+        self.assertNotIn("collect_recheck_ms", timing)
 
     def test_missed_collection_exits_after_continuously_seeing_the_original_board(self):
         before = autoplay.Board((("bai",),) * 4 + ((),) * 4, (autoplay.EMPTY, autoplay.USED, autoplay.USED))

@@ -10,9 +10,12 @@ from statistics import median
 
 from .data_paths import HISTORY_PATH
 
-EDGES_MS = (1, 2, 5, 10, 20, 50, 100, 250, 1000)
-BUCKET_LABELS = ("<1", "1–2", "2–5", "5–10", "10–20", "20–50",
-                 "50–100", "100–250", "250–1000", "≥1000")
+EDGES_MS = (0.2, 0.3, 0.4, 0.5, 0.75, 1, 2, 5, 10, 20, 50, 250)
+BUCKET_LABELS = (
+    f"<{EDGES_MS[0]:g}",
+    *(f"{low:g}–{high:g}" for low, high in zip(EDGES_MS, EDGES_MS[1:])),
+    f"≥{EDGES_MS[-1]:g}",
+)
 OUTCOMES = ("won", "no_solution", "timeout", "error", "interrupted")
 MEASURED = "opening_ms IS NOT NULL AND outcome = 'won'"
 METRIC_COLUMNS = ("hash_entries", "peak_memory_bytes", "memory_budget_bytes", "max_depth", "workers")
