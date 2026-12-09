@@ -6,7 +6,7 @@
 
 ## 1. 四篇核心文献精读与可复用结论
 
-本地 PDF 均保存在 `shenzhenIO/docs/` 目录下：
+本地 PDF 均保存在 `shenzhenIO/docs/ref/` 目录下：
 
 ### 1.1 Helmert (2003) — 广义 FreeCell 的 NP-完全性
 - **文献**：Malte Helmert, *Complexity results for standard benchmark domains in planning*, AIJ 143(2):219–262（[PDF](ref/Complexity%20results%20for%20standard%20benchmark%20domains%20in%20planning.pdf)，Sec. 4.3, Theorem 46, pp. 253–258）。
@@ -61,27 +61,27 @@
 
 ---
 
-## 3. 面向深圳纸牌结构的 4 个新数学攻关方向
+## 3. 面向深圳纸牌结构的 4 个新数学攻关方向（与 Lean 4 进度对照）
 
-除文献既有结论外，针对深圳纸牌的独有规则，整理出以下 4 个高价值数学切口：
+除文献既有结论外，针对深圳纸牌的独有规则，以下 4 个核心数学切口的攻关进展如下（完整证明见 [lean/ShenzhenRules.lean](../lean/ShenzhenRules.lean) 与 [IEEE Letters 论文](tex/main.pdf)）：
 
-1. **字牌「带暂存格占用时」的安全收集支配定理**
+1. **✅ 已封口 · 字牌「带暂存格占用时」的安全收集支配定理（B1）**
    - 一般情形下立即 `Collect(w)` 不保最优（会永久锁死 1 个空 `free` 格）；
-   - 但若 4 张同类字牌 `w` 全暴露且**至少已有 1 张在 `free` 格中**，收集后 `USED` 复用原有格子，可用空暂存格数**不降反升（若占 2~3 格则净增空位）**，且字牌永不能承托其他牌。
-   - 其在**可解性判定（Winnability）**下已严格成立（Type 1 Commit）；进一步待证的是：**它是否同样满足保最优性（Optimality-Preserving）**？
-2. **「安全送 `home`」的保最优充分条件**
-   - 在可解性阶段，条件 `rank(c) == lowest[s] && rank(c) <= min(lowest) + 1` 即可强制送 `home`；
-   - 在最优解阶段，因为 `auto_reduce` 免费，直接送 `home` 可能多花 1 步。待研究：在什么附加条件下（如送走后立刻净开 1 个空列且不会免费归位，或另两花色无 $k-1$ 且必须手动挪开 $c$）可以保最优地提交或剪枝？
-3. **含字牌跨列死锁环下界 & $k$-Buffer 死局松弛**
-   - 将 Paul-Helmert 死锁图扩展至包含**字牌 4 张同步暴露依赖**与**点数 1/2 跨列环**，证明顶点不相交环数可直接叠加到 `fast_lower_bound` 上且保持一致性；
-   - 利用**暂存格容量守恒**（剩余 $D$ 组字牌必消耗 $D$ 个暂存格），探索将现有的 0-buffer 死局松弛 `fast_blocked_without_buffer` 推广至 1-buffer 死局判据。
-4. **偏序规约（Partial-Order Reduction / 动作交换律）**
+   - 当 4 张同类字牌 `w` 全暴露且**至少已有 1 张在 `free` 格中**时，收集后 `USED` 复用原有格子，可用空暂存格数不降反增。
+   - **最新结论**：已在 Lean 4（[SafeCollection.lean](../lean/Shenzhen/SafeCollection.lean) + `Collection/*.lean` 6 个模块）通过**动态缓冲位耦合（`CollectionBuffer` / `Sim`）**同时封口强版 `b1_optimal`（$d^*(s) = 1 + d^*(t)$）与弱版 `b1_winnable`，并已落地至阶段 1 与阶段 2 C++ 求解器。
+2. **✅ 已证伪 · 「安全送 `home`」的保最优边界（B2）**
+   - 在可解性阶段，条件 `rank(c) == lowest[s] && rank(c) <= min(lowest) + 1` 是严格安全提交；
+   - **最新结论**：已在 [Examples.lean](../lean/Shenzhen/Examples.lean) 机检构造 3 牌最小反例 `HomeCounterexample`（`[r3] | [b3, g2]`，全部暂存格锁定），严格证明该条件**不保最优性**（送 `r3` 需 2 步，送 `b3` 仅 1 步），因此在工程上严格限定其只进入阶段 1，不进阶段 2。
+3. **✅ 环打包已封口 / ⏳ 死局松弛待续 · 含字牌跨列死锁环下界 & $k$-Buffer 死局松弛**
+   - **已完成**：[DeadlockBound.lean](../lean/Shenzhen/DeadlockBound.lean) 已证明涵盖低点数 2/3 列环与含字牌 2 列混合环的精确列不交环打包下界 `maxRingPackBound_consistent`（及与静态 `+1` 兜底取 `max` 的 `fastLowerBound_with_fallback_consistent`），并利用无标记列精确等价命题落地至 C++ 8-bit 掩码求值器；
+   - **后续方向**：补齐纯字牌跨列环（`dragonOverDragon`）、将现有 0-buffer 死局松弛 `fast_blocked_without_buffer` 形式化进 Lean 4，并探索结合暂存格容量守恒的 1-buffer 死局判据。
+4. **⏳ 下一阶段 · 偏序规约（Partial-Order Reduction / 动作交换律）**
    - 对作用于互不相交列/暂存格且不互相影响 `auto_reduce` 条件的连续独立动作，证明在最优解中总可重排为固定规范次序（Canonical Action Order），直接消除多步独立操作的 $k!$ 排列冗余。
 
 ---
 
 ## 4. 对生产版求解器（DLL）的直接架构落地
 
-基于上述理论（特别是 Helmert 2003 + Blake & Gent 2026），生产版 `shenzhen_solver.dll` 的两阶段分工更加清晰：
-- **阶段 1（极速可解性判定器 `fast_judge_solvability`）**：只保可解性、不要求最短，启用 **0-buffer 入口即判死局** + **Blake & Gent Theorem 1 安全送 `home` 静默提交** + **暂存格已有同类字牌时的安全 `Collect` 静默提交** + 死局早筛，最快速度剔除无解局并给有解局产出合法上界 $U$。
-- **阶段 2（严格最优证明器 `fast_prove_optimal`）**：仅对阶段 1 确认有解的局面启动，在原始无非最优提交的规则下跑 `(f, g)` 分层同步 A*（2,000 ms 硬上限），保证零漏最优解。
+基于上述理论与 Lean 4 机检证明，生产版 `shenzhen_solver.dll` 与离线研究版共享同一套两阶段引擎（实测全量 1,434 局配对见 [20261209-020500 回测报告](../archives/experiments/20261209-020500-lean-certified-optimizations/README.md)）：
+- **阶段 1（极速可解性判定器 `fast_first_search`）**：只保可解性、不要求最短，启用 **0-buffer 入口即判死局** + **单遍融合 `fast_reduce_winnable`（Blake & Gent Theorem 1 安全送 `home` + B1 安全收集）**，最快速度剔除无解局（49 局提速 **1.163×**）并给有解局产出合法上界 $U$（首解耗时提速 **1.238×**）。
+- **阶段 2（严格最优证明器 `fast_prove_optimal`）**：仅对阶段 1 确认有解的局面启动，在 100% Lean 4 认证的保最优规则下运行 `(f, g)` 分层同步 A\*——融合 **P1-B 精确列不交环打包下界 + 静态 `+1` 兜底 + 无损 `cutoff` 早退 + B1 宏步长强制收集**（生产硬上限 2,000 ms），在全量 1,434 局上实现 **0 偏差**、展开节点缩减 **1.294×（−22.74%）**、哈希条目缩减 **1.148×**、最大峰值内存降低 **12.0%**。

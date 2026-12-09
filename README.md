@@ -8,13 +8,14 @@
 
 | 游戏 | 做的事 | 技术栈 |
 | --- | --- | --- |
-| **[SHENZHEN I/O](shenzhenIO/README.md)** | 从游戏窗口识别纸牌牌面，用 C++ 搜索解，再回到游戏里一步步验证路线；附带 GUI、本地看板和最短路线证明。 | Python · C++ · CMake |
+| **[SHENZHEN I/O](shenzhenIO/README.md)** | 从游戏窗口识别纸牌牌面，用纯 POD 分层同步 A* 求解并证明全局最优，再回放验证；附带 GUI、本地看板、**Lean 4 形式化最优化证明**与 [IEEE Letters 论文](shenzhenIO/docs/tex/main.pdf)。 | Python · C++ · CMake · Lean 4 |
 | **[Hexologic](hexologicSolver/README.md)** | 从截图识别六边形谜题，翻译成整数线性约束，交给 HIGHS 求解并渲染答案。 | Python · OpenCV · cvxpy |
 | **[扫雷](superMinesweeper/README.md)** | 两条自动路线：CV 版像人一样看图，内存版直接读进程；另有反汇编补丁把棋盘从 30×24 扩到 62×62。 | Python · Win32 · 反汇编 |
 
 几个小细节：
 
-- 深圳 IO 的求解器在首解 10 ms 后才考虑开多线程，GUI 给每局 20 秒总预算。
+- **深圳 IO 求解器已完成 Lean 4 形式化最优化证明**：15 个模块零 `sorry`/零自定义公理机检认证了自动归约汇合性、4 条对称剪枝、精确列不交死锁环打包一致性下界与 B1 强版最优性支配规则（详见 [Lean 源码](shenzhenIO/lean/ShenzhenRules.lean) 与 [IEEE Letters 论文](shenzhenIO/docs/tex/main.pdf)）。在 1,434 局历史全量回测中，相比旧版提速 **193×**（14.78 小时 → 4.60 分钟，100% 穷尽证明最优且 0 偏差，生产 2 秒预算内证明最优率达 **98.2%**），在求解速度与严格最优证明的权衡上已处于目前全网 SHENZHEN I/O 纸牌求解器的**帕累托前沿**。
+- 深圳 IO 的求解器在首解 10 ms 后才考虑开多线程，GUI 给每局 20 秒总预算（其中阶段 2 最优证明硬上限 2 秒）。
 - 扫雷内存版在第一次点击前就拿到了全部雷位，所以它从不踩雷。
 - 62×62 补丁棋盘在压力测试里，一次点击翻开了 3834 个非雷格。
 
@@ -37,7 +38,7 @@
 
 | 项目 | 识别 / 输入 | 求解 | 自动操作 | 连续运行 |
 | --- | --- | --- | --- | --- |
-| SHENZHEN I/O | 自动识别游戏窗口 | C++ 搜索 | 自动回放并验证 | 支持无尽模式或指定局数，可整天挂着 |
+| SHENZHEN I/O | 自动识别游戏窗口 | C++ 分层 A* + Lean 4 认证剪枝 | 自动回放并验证 | 支持无尽模式或指定局数，可整天挂着 |
 | Hexologic | 读取一张截图 | cvxpy 整数规划 | 不操作游戏 | 单张截图，跑完即止 |
 | 扫雷 | 截图识别或读内存 | 规则 + 概率，或直接读雷位 | 后台自动点击 | CV 版可 `--games N` 连打（默认 1 局），内存版单局；没有无尽模式 |
 
@@ -56,7 +57,7 @@
 ```text
 MrGGameSolvers/
 ├─ docs/images/         # README 截图
-├─ shenzhenIO/          # SHENZHEN I/O 纸牌助手（Python + C++/CMake）
+├─ shenzhenIO/          # SHENZHEN I/O 纸牌助手（Python + C++/CMake + Lean 4 + IEEE Letters）
 ├─ hexologicSolver/     # Hexologic 截图识别与整数规划求解（Python）
 └─ superMinesweeper/    # XP 扫雷自动化与 winmine 补丁（Python + 反汇编）
 ```
@@ -65,7 +66,7 @@ MrGGameSolvers/
 
 | 项目 | 平台 | 主要依赖 |
 | --- | --- | --- |
-| ShenzhenIO | Windows | Python 3.12、CMake 3.21+、C++17、PySide6、OpenCV、mss、pywin32 |
+| ShenzhenIO | Windows | Python 3.12、CMake 3.21+、C++17、PySide6、OpenCV、mss、pywin32（形式化验证可选 Lean 4.36.0） |
 | Hexologic | 跨平台 | Python 3.12、numpy、opencv-python、pillow、cvxpy（推荐 highspy） |
 | 扫雷 | Windows | Python 3、numpy；补丁脚本需要 capstone、pefile |
 

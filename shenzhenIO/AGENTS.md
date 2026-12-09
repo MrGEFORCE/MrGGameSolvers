@@ -5,7 +5,8 @@
 ## 代码入口
 
 - `gui.py` → `gui_app/window.py` → `gui_app/play_session.py` 是实际游玩入口。`cv/autoplay.py` 管识别、鼠标输入与状态转移。
-- `cppSolver/solver.cpp` 是规则、动作和 C ABI 入口。生产版与离线最短路线引擎现已统一走 `fast_state.inc` + `fast_optimal_search.inc`（纯 POD 状态机 + 分层同步 A*）；旧版 `compact_search.inc`、`short_route_search.inc` 与 `route_scoring.inc` 仍供 `parallel_bench` 对照模式使用，并已归档至 `archives/legacy-solver-20261208/`。`solver_dll.py` 是 ctypes 与进程隔离层。默认 Release 产物统一在 `cppSolver/build/`。
+- `cppSolver/solver.cpp` 是规则、动作和 C ABI 入口。生产版与离线最短路线引擎现已统一走 `fast_state.inc` + `fast_optimal_search.inc`（纯 POD 状态机 + Lean 4 认证的精确环打包下界与 B1 宏步长提交 + `(f, g)` 分层同步 A\*）；旧版 `compact_search.inc`、`short_route_search.inc` 与 `route_scoring.inc` 仍供 `parallel_bench` 对照模式使用，并已归档至 `archives/legacy-solver-20261208/`。`solver_dll.py` 是 ctypes 与进程隔离层。默认 Release 产物统一在 `cppSolver/build/`。
+- `lean/` 是 Lean 4.36.0 形式化验证工程（15 模块，0 `sorry`/0 `admit`/0 自定义公理），覆盖规则汇合性、4 条对称消除、精确环打包一致性下界与 B1 强版最优性；`docs/tex/` 存放配套 IEEE Transactions Letters 论文源码与 `main.pdf`，`docs/ref/` 存放参考文献 PDF。
 - `storage/timing_history.py` 和 `storage/route_history.py` 读写本地历史库。数据路径由 `storage/data_paths.py` 统一定义，默认 `.local-data/`，可用 `SHENZHEN_DATA_DIR` 指向外部目录。`dashboard/__main__.py` 和 `template.html` 展示数据。Python 后端变更后需要重启看板服务，刷新可读取新的数据库写入。
 - `cppSolver/benchmarks/backtest_history.py` 盘点和回测，`route_research.py` 做可续跑的深搜和逐步评分。根目录的 `python run_route_research.py` 是夜间入口。
 
@@ -20,4 +21,4 @@
 
 - 当前研究方向是扩充已证明的最短路线语料，用 `route_research rank` 看合法候选的排序，再做独立牌局配对。暂存格动作在最初小样本里值得进一步检查。`status` 只看已同步的研究表，看板还会合并 GUI 留存的开局和路线。
 - 改算法后重建 DLL 和 benchmark，用同一批牌面以新求解器版本回测。按时间戳把原始 JSONL、日志和证明留在本地数据目录。需要分享时在 `archives/experiments/` 提交审阅后的报告和对照脚本，更新 [归档索引](archives/README.md)。
-- 最小验证是 `python -m unittest discover`。改规则或搜索时再跑原生文本求解、C++ 路线合法性验证和历史回测。改看板时用同一数据库检查样本和分桶。搬迁后重建 CMake 与虚拟环境，运行数据和档案的迁移见 [搬迁清单](README.md#搬迁清单)。
+- 最小验证是 `python -m unittest discover`（当前 30 项单测）。改规则或搜索时再跑原生文本求解、C++ 路线合法性验证和历史回测；涉及阶段 2 新剪枝/下界时，先在 `lean/` 完成机检证明再合入 C++。改看板时用同一数据库检查样本和分桶。搬迁后重建 CMake 与虚拟环境，运行数据和档案的迁移见 [搬迁清单](README.md#搬迁清单)。

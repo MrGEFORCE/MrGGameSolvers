@@ -1,6 +1,6 @@
 # 求解器原理、数据结构与数据口径
 
-本文系统说明 SHENZHEN I/O 纸牌求解器的规则建模、核心数据结构、最优解证明算法以及生产版与离线研究版的口径差异。若关注未来百万级牌局的 GPU 加速方案，见 [CUDA 并行加速设计方案](cuda_plan.md)；若关注复杂度文献、熵/NN 视角、死锁与支配剪枝理论及 Lean 4 形式化任务清单，见 [数学结构调研](math_research.md) 与 [Lean 攻关任务书](lean_tasks.md)。
+本文系统说明 SHENZHEN I/O 纸牌求解器的规则建模、核心数据结构、最优解证明算法以及生产版与离线研究版的口径差异。若关注未来百万级牌局的 GPU 加速方案，见 [CUDA 并行加速设计方案](cuda_plan.md)；若关注复杂度文献、死锁与支配剪枝理论及 Lean 4 形式化证明，见 [数学结构调研](math_research.md)、[Lean 攻关任务书](lean_tasks.md)、[Lean 4 源码](../lean/ShenzhenRules.lean) 与 [IEEE Letters 论文](tex/main.pdf)。
 
 ---
 
@@ -79,7 +79,9 @@ struct FastState {
 4. 多个暂存格放着相同字牌时，仅从编号最小的那个格尝试移回列中。
 
 > [!NOTE]
-> 对于字牌收集与手工送完成区，求解器**不做**激进的“强制优先”剪枝。因为立刻收集字牌会永久锁死一个暂存格，有时先借该暂存格腾挪再收集反而更短；保留完整合法分支才能保证数学上的严格最优性。
+> **Lean 4 认证的严格最优性支配边界（B1 vs. B2）**：
+> - **B1（暂存格已占同类字牌时的安全收集）**：当某类字牌 4 张全暴露且**至少已有 1 张在暂存格中**时，收集不会减少空暂存格数；该规则已由 [SafeCollection.lean](../lean/Shenzhen/SafeCollection.lean) 中的 `b1_optimal`（强版）通过动态缓冲位耦合严格证明保最短路长度（$d^*(s) = 1 + d^*(t)$），并已通过 `fast_reduce_optimal` 接入阶段 2 最优证明器。
+> - **全列顶字牌收集与手工送 `home`（B2）**：在阶段 2 中**不做**强制提交——全列顶收集会永久锁死一个空暂存格，而安全送 `home` 已由 [Examples.lean](../lean/Shenzhen/Examples.lean) 中的 3 牌最小反例 `HomeCounterexample`（`[r3] | [b3, g2]`）证伪保最优性，仅在阶段 1 可解性判定器中使用。
 
 ### 3.4 16 字节/槽分片开放寻址去重表 `FlatDepthTable`
 
@@ -100,29 +102,30 @@ Slot（共 16 字节，一条 64B 缓存行可放 4 个槽位）：
 
 ---
 
-## 4. 严格容许且一致的下界函数 `fast_lower_bound`
+## 4. Lean 4 认证的严格容许且一致下界 `fast_lower_bound`
 
-最优性证明能提速两个数量级，除数据结构外，最核心的算法突破是构造了**既严格容许（Admissible，绝不高估）又严格一致（Consistent，单步最多降 1）**的下界函数 $h_{\text{lb}}(s)$。
+最优性证明能提速近两个数量级，除数据结构外，最核心的算法突破是构造了**既严格容许（Admissible，绝不高估）又严格一致（Consistent，单步最多降 1）**且已由 Lean 4 机检认证（[LowerBound.lean](../lean/Shenzhen/LowerBound.lean) 与 [DeadlockBound.lean](../lean/Shenzhen/DeadlockBound.lean)）的组合下界 $h_{\text{full}}(s)$。
 
-### 4.1 计算规则
+### 4.1 计算规则（基础项 + 精确死锁环打包 + 静态 `+1` 兜底）
 
-令 $\text{floor} = 2$（`live = true`）或 $0$（`live = false`），对每个状态 $s$：
+令 $\text{floor} = 2$（`live = true`）或 $0$（`live = false`），对每个非终局状态 $s$：
 
-1. **未收集字牌组数 $D(s) \in \{0, 1, 2, 3\}$**：只要场上（列中或暂存格中）仍存在某类字牌，至少需要 1 次 `Collect` 动作。
-2. **列内强制搬运牌组数 $R(s)$**：对每列自底向上扫描，按「相邻两张是否满足 `can_stack`」将列切分为若干极大连续可叠放牌组（maximal stackable runs）。扫描过程中维护当前位置**下方**已见到的：
-   - 同花色最小点数 `lowest_suit[su]`
-   - 全花色最小点数 `lowest_any`
-   - 已出现字牌集合 `dragon_below`
+1. **基础下界 $h_{\text{base}}(s) = D(s) + \sum_{c=0}^{7} \text{colBound}(s, c)$**：
+   - **未收集字牌组数 $D(s) \in \{0, 1, 2, 3\}$**：只要场上（列中或暂存格中）仍存在某类字牌，至少需要 1 次 `Collect` 动作。
+   - **列内强制搬运牌组数 $\text{colBound}(s, c)$**：对每列自底向上扫描，按「相邻两张是否满足 `can_stack`」将列切分为若干极大连续可叠放牌组（maximal stackable runs）。扫描过程中维护当前位置**下方**已见到的同花色最小点数 `lowest_suit[su]`、全花色最小点数 `lowest_any` 与已出现字牌集合 `dragon_below`。若牌 $x$ 满足以下三条之一，则标记 $x$ 所在 run 为「必须手动离开本列」：
+     - **(a) 同花色逆序**：$x$ 是数字牌，且 $\text{rank}(x) > \text{lowest\_suit}[\text{suit}(x)]$；
+     - **(b) 跨花色阻挡自动归位**：$x$ 是数字牌，且 $\text{rank}(x) > \max(\text{floor}, \text{lowest\_any})$；
+     - **(c) 同类字牌自压**：$x$ 是字牌，且 `dragon_below` 已含同类字牌。
+     每个被标记的 run **至多计 1 次**。
+2. **精确列不交死锁环打包 `fast_extra_ring_pack_bound`（P1-B）**：
+   - 覆盖两类单列扫描遗漏的相邻压制跨列死锁环：(i) **低点数 2/3 列环**（点数 2 压点数 1 的异色循环）；(ii) **含字牌 2 列混合环**（数字牌压字牌 `d` 与字牌 `d` 压更低点数数字牌互锁）。
+   - 利用无标记列精确等价命题：任何触及 `colBound(s, c) >= 1` 列的环净收益 $1 - \sum \text{colBound}(s, c) \le 0$，因此 Lean 证明一致性的全局最大打包值 $h_{\text{ring}}(s)$ **严格等于** $h_{\text{base}}(s)$ 加上「仅使用 $\text{colBound}(s, c) = 0$ 列的最大列不交环数」。
+   - C++ 侧先做 12 字节寄存器级预筛（若无潜在环立即 0 分配返回），再在至多 8 个无标记列上用 8-bit 位掩码求精确最大匹配 / 3 元环打包；46,228 个随机局面 / 272,157 条转移与 Lean 暴力镜像比对 **0 偏差、0 一致性违例**。
+3. **静态 `+1` 无降界动作兜底（`fastLowerBound_with_fallback`）**：
+   - 若环打包增益为 0，则以 $O(1)$ 静态检测是否存在任一合法手工动作能使 $h_{\text{base}}$ 下降（即就绪字牌收集，或任一被标记顶段底牌可合法离列）；若不存在，则必多花至少 1 步（同时自动覆盖 $h_{\text{base}} = 0$ 的非终局情形）。
+   - 阶段 2 调用时传入剪枝阈值 `cutoff = f_cap - child_g`：一旦 $h_{\text{base}} \ge \text{cutoff}$，立即无损早退跳过环打包与兜底扫描。
 
-   若牌 $x$ 满足以下三条之一，则标记 $x$ 所在 run 为「必须手动离开本列」：
-   - **(a) 同花色逆序**：$x$ 是数字牌，且 $\text{rank}(x) > \text{lowest\_suit}[\text{suit}(x)]$；
-   - **(b) 跨花色阻挡自动归位**：$x$ 是数字牌，且 $\text{rank}(x) > \max(\text{floor}, \text{lowest\_any})$；
-   - **(c) 同类字牌自压**：$x$ 是字牌，且 `dragon_below` 已含同类字牌。
-
-   每个被标记的 run **至多计 1 次**（即使同一 run 内有多张牌被标记也只加 1）。
-3. **非终局兜底**：若 $D(s) + R(s) = 0$ 但场上仍有牌（例如跨列循环依赖 `[b1,r2] / [r1,g2] / [g1,b2]`），则取 $1$。
-
-$$h_{\text{lb}}(s) = \begin{cases} 0, & s \text{ 为终局} \\ \max\big(1,\; D(s) + R(s)\big), & \text{否则} \end{cases}$$
+$$h_{\text{full}}(s) = \begin{cases} 0, & s \text{ 为终局} \\ \max\big(h_{\text{ring}}(s),\; h_{\text{base}}(s) + \mathbb{I}[\text{no base-reducing move}]\big), & \text{否则} \end{cases}$$
 
 ### 4.2 为什么严格容许（绝不剪掉最优解）？
 
@@ -166,13 +169,17 @@ $$h_{\text{lb}}(s) = \begin{cases} 0, & s \text{ 为终局} \\ \max\big(1,\; D(s
   2. 有解局通常在 **< 1 ms** 内确认可解，并产出 100% 合法的兜底路线与初始上界 $U$ 交给阶段 2（阶段 2 在原始无非最优提交的规则下从零证明严格最短路）。
 
 ### 阶段 2：`(f, g)` 分层同步 A* 最优证明（`fast_prove_optimal`）
-- 若 $h_{\text{lb}}(\text{initial}) \ge U$，首解当即完成最优性证明，阶段 2 零展开返回。
-- 否则维护二维扁平桶 `buckets[f][g]`（$f = g + h_{\text{lb}}(s)$），按外层 `f` 从 $h_{\text{lb}}(\text{initial})$ 递增至 $U - 1$、内层 `g` 从 $0$ 递增至 `f` 逐层展开：
-  - **为什么零锁竞争且适合多核/GPU？** 当前层 `buckets[f][g]` 是只读扁平数组，所有子节点的深度统一为 `g + 1`。节点数 `< 128` 时主线程直接跑（零线程唤醒开销）；`≥ 128` 时由**持久化线程池（`LayerThreadPool`）**以 64 节点为单位动态分块无锁展开，各自写入线程私有输出桶 `out_by_f[next_f]`，层末合并后立即 `swap` 释放已展开层内存。
-  - **为什么零重复展开且首次见终局即完成证明？** 因为 $h_{\text{lb}}$ 严格一致：
-    1. 所有子节点的 $f' \ge f$，绝不会向已展开的更小 $f$ 回灌；
-    2. 只要在 `f_cur` 层中生成任一终局（必有 $g' = f_{\text{cur}}$），由于所有 $f < f_{\text{cur}}$ 均已穷尽，当即严格证明 $L^* = f_{\text{cur}}$ 并立刻中止整层，完全不展开任何 $f > L^*$ 的节点；
-    3. 任何满足 $g' + h_{\text{lb}}(\text{child}) \ge U$ 的子节点在入哈希表前直接丢弃；若 `U` 收紧，立即释放所有 $f \ge U$ 的未展开桶。
+- 入口先执行 `fast_reduce_optimal`（`auto_reduce` + Lean 认证的 B1 强版强制收集，至多连收 3 组），若 `init_commits + h_full(initial) >= U`，首解当即完成最优性证明，阶段 2 零展开返回。
+- 否则维护二维扁平桶 `buckets[f][g]`（$f = g + h_{\text{full}}(s)$），按外层 `f` 从 `init_f` 递增至 $U - 1$、内层 `g` 从 $0$ 递增至 `f` 逐层展开：
+  - **宏步长 B1 压缩（`fast_apply_move_optimal`）**：每条手工动作落子后执行 `fast_reduce_optimal`；若连续触发 $k \in \{0, 1, 2, 3\}$ 次 B1 安全收集（统一采用与 `generate_moves` 对齐的规范槽位 `fast_collection_slot`，经 `collect_slots_reindex` 证同构），直接记录全部动作并将终态按 `child_g = g_cur + 1 + k` 写入线程私有桶 `out_by_dg[k][next_f]`，中间状态完全不入哈希表。
+  - **为什么零锁竞争且适合多核/GPU？** 当前层 `buckets[f][g]` 是只读扁平数组。节点数 `< 128` 时主线程直接跑（零线程唤醒开销）；`≥ 128` 时由**持久化线程池（`LayerThreadPool`）**以 64 节点为单位动态分块无锁展开，层末按 `target_g = g_cur + 1 + k` 归并后立即 `swap` 释放已展开层内存。
+  - **为什么零重复展开且首次见终局即完成证明？** 因为 $h_{\text{full}}$ 对单步严格一致，沿 $1 + k$ 步宏转移同样满足 $f_{\text{cur}} \le \text{next\_f}$ 且 $g_{\text{child}} > g_{\text{cur}}$：
+    1. 绝不会向已展开的更小 `f` 或当前层的更小 `g` 回灌；
+    2. 只要在 `f_cur` 层中生成任一终局满足 `child_g <= f_cur`，当即严格证明 $L^* = f_{\text{cur}}$ 并立刻中止整层，完全不展开任何 $f > L^*$ 的节点；
+    3. 任何满足 `child_g + h_full(child) >= U` 的子节点在入哈希表前直接丢弃（并触发 `cutoff` 早退）；若 `U` 收紧，立即释放所有 $f \ge U$ 的未展开桶。
+
+> [!NOTE]
+> 在全量 1,434 局历史牌面配对回测中（[20261209-020500 回测报告](../archives/experiments/20261209-020500-lean-certified-optimizations/README.md)），接入全套 Lean 认证优化后：全部 1,385 局最优步数与 49 局无解 0 冲突，99.86% 有解局展开节点下降（总展开 `4.287 亿 → 3.312 亿`，**1.294× 缩减**；简单局达 **1.356×**），哈希条目缩减 **1.148×**，最大峰值内存降低 **12.0%**（`2,547.2 → 2,240.7 MiB`），原生总耗时 `286.22 s → 275.71 s`（对比旧版引擎总提速达 **193×**）。
 
 ---
 
