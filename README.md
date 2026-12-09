@@ -4,6 +4,12 @@
 
 如果一局游戏有唯一解，那它就不该只靠手速。这个仓库把不同游戏的求解器放在一起：从屏幕识别到建立模型，再到搜索、回放和验证，尽量把“怎么把游戏玩明白”的过程完整留下来。
 
+## Projects / 项目入口
+
+- **[SHENZHEN I/O Solitaire Solver / 深圳 I/O 纸牌求解器](shenzhenIO/README.md)**: Windows game-window recognition, automatic replay, and a C++ A* search with a separate shortest-solution proof phase. The [Lean 4 model](shenzhenIO/lean/ShenzhenRules.lean) verifies key pruning rules and lower bounds.
+- **[Hexologic Solver / 六边形逻辑谜题求解器](hexologicSolver/README.md)**: screenshot recognition and integer programming for Hexologic puzzles.
+- **[Minesweeper Solver / 扫雷求解器](superMinesweeper/README.md)**: screenshot-based deduction, probability analysis, and automatic play on Windows.
+
 ## 不同游戏，不同解法
 
 | 游戏 | 做的事 | 广义复杂度 | 技术栈 |
