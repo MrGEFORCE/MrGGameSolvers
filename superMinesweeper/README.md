@@ -1,5 +1,7 @@
 # 扫雷自动化与 winmine 大棋盘补丁
 
+**简体中文** · [English](README.en.md)
+
 面向 Windows XP 扫雷 `winmine.exe` 的自动游玩与逆向实验，包含两条互不依赖的自动路线和一套反汇编补丁。
 
 | 目录 | 方式 | 依赖 |

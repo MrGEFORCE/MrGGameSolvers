@@ -1,5 +1,7 @@
 # Hexologic 求解器
 
+**简体中文** · [English](README.en.md)
+
 从一张 Hexologic 游戏截图出发，识别格子、链接色、固定点、比较符号和目标数字，转成整数线性约束，再用 cvxpy 求出每格取值，并输出标注图与答案图。
 
 识别细节见 [识别.md](识别.md)，求解模板见 [solver.py](solver.py)。

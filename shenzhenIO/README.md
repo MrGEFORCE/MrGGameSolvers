@@ -1,5 +1,7 @@
 # 深圳纸牌助手
 
+**简体中文** · [English](README.en.md)
+
 Windows 上的 SHENZHEN I/O 纸牌助手。它从游戏窗口识别牌面，用纯 POD + 分层同步 A* 引擎求解并严格证明全局最优，再按需在游戏里执行并验证路线；核心下界、死局判据与支配剪枝均已完成 **Lean 4.36.0 机检形式化证明**（21 模块、0 `sorry`/0 自定义公理），并附广义游戏 NP-hard 严格证明。也可以只判断有解、离线回测、寻找最短路线，或在本地看板查看历史数据。
 
 新会话从 [AGENTS.md](AGENTS.md) 开始。算法与数据口径见 [求解器说明](docs/solver.md)，性能回测默认要求见 [性能回测规范](docs/benchmarking.md)，数学调研、形式化进度与后续规划见 [数学结构调研](docs/math_research.md)、[Lean 攻关任务书](docs/lean_tasks.md)、[后续路线图](docs/roadmap.md) 与 [IEEE Letters 论文](docs/tex/main.pdf)，选型依据见 [实验沿革](docs/experiments.md) 和 [原始归档索引](archives/README.md)。
