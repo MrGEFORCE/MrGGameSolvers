@@ -6,11 +6,15 @@
 
 ## 不同游戏，不同解法
 
-| 游戏 | 做的事 | 技术栈 |
-| --- | --- | --- |
-| **[SHENZHEN I/O](shenzhenIO/README.md)** | 从游戏窗口识别纸牌牌面，用纯 POD 分层同步 A* 求解并证明全局最优，再回放验证；附带 GUI、本地看板、**Lean 4 形式化最优化证明**与 [IEEE Letters 论文](shenzhenIO/docs/tex/main.pdf)。 | Python · C++ · CMake · Lean 4 |
-| **[Hexologic](hexologicSolver/README.md)** | 从截图识别六边形谜题，翻译成整数线性约束，交给 HIGHS 求解并渲染答案。 | Python · OpenCV · cvxpy |
-| **[扫雷](superMinesweeper/README.md)** | 两条自动路线：CV 版像人一样看图，内存版直接读进程；另有反汇编补丁把棋盘从 30×24 扩到 62×62。 | Python · Win32 · 反汇编 |
+| 游戏 | 做的事 | 广义复杂度 | 技术栈 |
+| --- | --- | --- | --- |
+| **[SHENZHEN I/O](shenzhenIO/README.md)** | 从游戏窗口识别纸牌牌面，用纯 POD 分层同步 A* 求解并证明全局最优，再回放验证；附带 GUI、本地看板、**Lean 4 形式化最优化证明**与 [IEEE Letters 论文](shenzhenIO/docs/tex/main.pdf)。 | 最优求解 `OPT` / `Promise-OPT` **NP-hard**；一元 `PLANLEN` **NP-complete**；`PLANEX` **NP-hard**（$\in \text{PSPACE}$） | Python · C++ · CMake · Lean 4 |
+| **[Hexologic](hexologicSolver/README.md)** | 从截图识别六边形谜题，翻译成整数线性约束，交给 HIGHS 求解并渲染答案。 | 可行性 **NP-complete** / 求解 **NP-hard**（三方向离散层析 + ILP） | Python · OpenCV · cvxpy |
+| **[扫雷](superMinesweeper/README.md)** | 两条自动路线：CV 版像人一样看图，内存版直接读进程；另有反汇编补丁把棋盘从 30×24 扩到 62×62。 | 一致性 **NP-complete**，推安全格 **co-NP-complete**，精确算概率 **#P-complete**（内存版 $O(1)$ 掀桌子） | Python · Win32 · 反汇编 |
+
+> **别被“全员 NP-hard”吓到**：计算复杂度说的是任意大输入规模 $n \to \infty$ 下的最坏对抗实例，而不是现实里的固定规模牌局。在真实游戏里，盘面规模有限、约束高度稀疏，只要选对建模与算法——强下界 + 保最优剪枝（SHENZHEN I/O 中位 **30.8 ms** 证出全局最优）、直接交给现代 MILP 求解器（Hexologic 瞬时出解）、按局部边界解耦推理（扫雷 CV，或者内存版直接读雷位）——所谓的指数壁垒在现实规模下完全可以被打穿。证明 NP-hard 不是宣判“解不了”，而是帮我们早点放弃幻想“纯贪心一步到位”，直接走上**建模 + 下界 + 剪枝 + 工程压榨**的正道。
+
+<img src="docs/images/complexity_landscape.png" width="760" alt="三个子项目的计算复杂度版图（PSPACE 至 L）">
 
 几个小细节：
 
