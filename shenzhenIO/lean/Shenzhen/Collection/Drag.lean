@@ -429,4 +429,33 @@ theorem normalize_drag {s raw : State} {src dst : Place} (hop : BufferHop src ds
   · exact .inl (by simpa only [autoReduce_idem] using skip)
   · exact .inr ⟨a, by simp [step, applied, eq]⟩
 
+/-- An automatic trace that keeps both endpoints of a pending drag intact. -/
+inductive AutoOutside (src dst : Place) : State → State → Prop where
+  | refl (s : State) : AutoOutside src dst s s
+  | pop {s t : State} (p : Place) (ready : readyAt s p = true)
+      (not_src : p ≠ src) (not_dst : p ≠ dst)
+      (rest : AutoOutside src dst (s.pop p) t) : AutoOutside src dst s t
+
+/-- When earlier automatic pops miss the drag endpoints, the same action
+    can be replayed and has the same normal form. -/
+theorem drag_replays_outside {s t raw : State} {src dst : Place} (hop : BufferHop src dst)
+    (n : Nat) (trace : AutoOutside src dst s t)
+    (move : applyAction s (dragAction hop n) = some raw) :
+    ∃ next, applyAction t (dragAction hop n) = some next ∧ autoReduce next = autoReduce raw := by
+  induction trace generalizing raw with
+  | refl => exact ⟨raw, move, rfl⟩
+  | @pop s t p ready not_src not_dst rest ih =>
+    obtain ⟨moving, remain, shape, run, drop, rfl, length⟩ := drag_decompose hop n move
+    have nonempty : moving ≠ [] := by intro h; simp [h, isRun] at run
+    have shape' := (pop_at_other s p src (Ne.symm not_src)).trans shape
+    have drop' := drop_other_pop drop (Ne.symm not_dst)
+    have raw_ready := drag_preserves_ready hop shape nonempty drop
+      (congrArg List.head? (drag_at_other s src dst p moving remain not_src not_dst)) ready
+    have carried := drag_apply hop shape' run drop'
+    rw [← length] at carried
+    obtain ⟨next, applied, reduced⟩ := ih carried
+    have same := drag_pop_elsewhere hop shape nonempty drop not_src not_dst
+    exact ⟨next, applied, reduced.trans ((congrArg autoReduce same).trans
+      (autoReduce_pop_eq _ _ raw_ready).symm)⟩
+
 end Shenzhen.CollectionReplay

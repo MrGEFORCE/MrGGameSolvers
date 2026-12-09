@@ -54,6 +54,8 @@ def seed_replay(args, history):
     rows = list(read_jsonl(args.replay))
     provenance = json.loads(args.replay.with_name("run.json").read_text(encoding="utf-8"))
     solver_id = "dll:" + provenance["dll_sha256"]
+    batch_id = args.replay.resolve().parent.name
+    batch_total = len(rows)
     history.remember_boards(rows)
     seeded = Counter()
     for row in rows:
@@ -71,9 +73,16 @@ def seed_replay(args, history):
             status, termination = "no_solution", "first_no_solution"
         else:
             continue
-        metrics = {**row["metrics"], "elapsed_ms": row["elapsed_ms"], "termination": termination,
-                   "improvements": row.get("solutions", [])}
-        history.save(row["case_id"], solver_id, metrics.get("refinement_cap_ms") or 500, 0, status, path, metrics)
+        metrics = {
+            **row["metrics"],
+            "source": "production_replay",
+            "batch_id": batch_id,
+            "batch_total": batch_total,
+            "elapsed_ms": row["elapsed_ms"],
+            "termination": termination,
+            "improvements": row.get("solutions", []),
+        }
+        history.save(row["case_id"], solver_id, metrics.get("refinement_cap_ms") or 2000, 0, status, path, metrics)
         seeded[status] += 1
     print(json.dumps({"solver_id": solver_id, "seeded": seeded, **history.summary()}), flush=True)
 

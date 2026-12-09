@@ -105,6 +105,12 @@ def latest_production_replay(db, corpus):
     """, (batch["solver_id"], batch["budget_ms"], batch["memory_mib"], batch["batch_id"])).fetchall()
     metrics = [json.loads(row["metrics_json"]) for row in rows]
     first = sorted(item["first_solution_ms"] for item in metrics if item.get("first_solution_ms") is not None)
+    optimal_elapsed = sorted(
+        item["elapsed_ms"]
+        for row, item in zip(rows, metrics)
+        if row["status"] == "optimal" and item.get("elapsed_ms") is not None
+    )
+    saved_items = [item["saved_moves"] for item in metrics if item.get("saved_moves") is not None]
     return {
         "batch_id": batch["batch_id"], "solver_id": batch["solver_id"], "total": batch["batch_total"],
         "budget_ms": batch["budget_ms"],
@@ -116,7 +122,11 @@ def latest_production_replay(db, corpus):
                                for row in rows),
         "first_median_ms": median(first) if first else None,
         "first_p95_ms": first[ceil(0.95 * len(first)) - 1] if first else None,
+        "optimal_median_ms": median(optimal_elapsed) if optimal_elapsed else None,
+        "optimal_p95_ms": optimal_elapsed[ceil(0.95 * len(optimal_elapsed)) - 1] if optimal_elapsed else None,
         "refined": sum(item.get("refinement_ms") is not None for item in metrics),
+        "improved": sum(v > 0 for v in saved_items),
+        "saved_samples": len(saved_items),
         "saved_moves": sum(item.get("saved_moves") or 0 for item in metrics),
     }
 

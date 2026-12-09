@@ -131,12 +131,9 @@
 
 ### P2（理论定调 · 纸面严谨证明即可，不强制进 Lean）
 
-1. **广义深圳纸牌 NP-完全 / 最优解 NP-难 严格规约证明**
-   - 明确推广参数：固定 3 花色、固定常数个暂存格（或按字牌组数联动）、允许数字牌最大点数 $n$ 与列数 $w$ 增长；
-   - 改造 Helmert (2003) 的 3-SAT 规约（将 4 花色双色交替叠放适配到深圳纸牌的 **3 花色异色叠放**，或巧妙利用深圳纸牌特有的「4 张字牌收集锁格」构造更短的 3-SAT / 集合覆盖规约），严格证明：
-     - `PLANEX-SHENZHEN` 是 **NP-complete**；
-     - `OPT-SHENZHEN`（求最短步数）是 **NP-hard**。
-2. **推论（熵/势能函数下界）**：作为复杂度推论，严格写出“除非 $\text{P} = \text{NP}$，不存在多项式时间可计算且无局部极小值/无死胡同的纯熵减势能函数”。
+1. **已证下界**：[广义深圳纸牌的复杂度](generalized_complexity.md) 给出三花色 3-SAT 直接规约。`PLANEX` 与 `OPT` 在三格全空、完整牌副、各列等高的新发牌承诺下仍为 NP-hard；另一个带代价间隔的规约证明，即使承诺局面有解，求最短步数仍为 NP-hard。这是两条独立的加强，不主张同时附加两种承诺。一元预算的 `PLANLEN` 为 NP-complete。
+2. **上界与后续目标**：一般 `PLANEX` 属于 PSPACE。可逆拖动区段仍缺少多项式长度界，因此一般 `PLANEX ∈ NP` 尚待证明。
+3. **势能函数推论**：若能从任意可解输入用多项式时间选取保可解性的降势动作，且下降路径长度有多项式上界，则沿途重放并验证终局即可多项式时间判定 `PLANEX`，从而推出 $\text{P}=\text{NP}$。
 
 ---
 
@@ -145,10 +142,14 @@
 按工程收益与形式化完整度排序，后续 3 个高价值方向如下：
 
 1. **P3-A：全栈形式化收口 + 补齐纯字牌跨列环（最推荐优先）**
-   - **补齐 `fast_blocked_without_buffer` 可靠性证明**：这是目前 C++ Phase 2 最优求解器中唯一尚未进入 Lean 机检的剪枝函数；证完其可靠性（返回 `true` 则无任何获胜路径）后，整个 Phase 2 最优引擎的全部数学规则达到 **100% 形式化认证**。
-   - **补齐纯字牌跨列环**：在 [DeadlockBound.lean](../lean/Shenzhen/DeadlockBound.lean) 的 `candidatesForRings` 中加入 `dragonOverDragon` 候选（如列 $c_1$ 中 `白` 压 `发`、列 $c_2$ 中 `发` 压 `白`，或 3 字牌跨列循环互压），直接复用现有 `ClosedRing` / `maxRingPackBound_consistent` 证明框架即可封口，补上当前下界的最后一块静态环盲区。
-   - 进阶：探索 $1$-Buffer 死局松弛判据（仅剩 1 空暂存格/空列，或结合剩余 $D$ 组字牌容量守恒）。
+   - **0-buffer 饱和已机检**：[ZeroBufferSaturation.lean](../lean/Shenzhen/ZeroBufferSaturation.lean) 的 `saturate_closed_covers` 证明成功返回的不动点自动满足 `Closed/Covers`。[ZeroBufferLoop.lean](../lean/Shenzhen/ZeroBufferLoop.lean) 给出无燃料的可执行循环，以及终止性和不可解性证明。C++ `fast_blocked_without_buffer` 的高度和掩码与 Lean 循环模型之间仍需实现对应证明。
+   - **纯字牌跨列环已机检**：[DeadlockBound.lean](../lean/Shenzhen/DeadlockBound.lean) 纳入字牌压字牌的两列和三列闭环，候选保留定理、一致性与容许性均通过。[Examples.lean](../lean/Shenzhen/Examples.lean) 机检两列互压、三色循环及各自最短路线。原生实现待同步。
+   - **容量守恒已机检**：[DragonCapacity.lean](../lean/Shenzhen/DragonCapacity.lean) 的 `dragonCapacity_step` 证明剩余字牌组数加锁格数不变，`no_win_of_dragon_capacity` 排除总数大于 3 的状态。标准开局已经满足等式，后续 1-buffer 剪枝需要结合冻结顺序。
 2. **P3-B：动作交换律与偏序规约（Partial-Order Reduction，Phase 2 提速潜力最大）**
-   - 形式化定义两步动作 `a1, a2` 的独立性条件（操作列/暂存格互不相交且不互相触发新 `autoReady`），证明 `step (step s a1) a2 = step (step s a2) a1`，在最优搜索中强制规范顺序、剪除大量 `A→B` 与 `B→A` 的排列冗余。
+   - [PartialOrder.lean](../lean/Shenzhen/PartialOrder.lean) 的 `canSwapDrags_sound` 证明三类拖动在操作端点互不相交、各自自动归约不删除对方端点牌时可交换。`ordered_winning_route` 是树搜索结论，不可直接用来证明盘面去重下的父动作剪枝。
+   - **两类误用已机检**：[Examples.lean](../lean/Shenzhen/Examples.lean) 的 `ParentPriorityExample` 中，两次不同首拖动在自动归约后得到同一盘面、同一 `g`；仅按父动作优先级剪枝时，保留错误代表会漏掉所有两步解。两步是这种合并后误剪所需的最小步数，不主张牌数全局最少。`B1DiamondExample` 则证明普通拖动可换序不代表 B1 宏图亦可换序：某个顺序首步后立即收字，另一拖动随即非法。
+   - **图搜索判据已机检**：[GraphSearchPOR.lean](../lean/Shenzhen/GraphSearchPOR.lean) 的 `canonical_shortest` 将 B1 宏图接到真实最短手工步数；[GraphSearchTT.lean](../lean/Shenzhen/GraphSearchTT.lean) 证明同一规范化盘面的同价到达可任取代表，但被剪的出边必须有一条从实际前驱出发的可生成两步宏路径，终点相同、总代价不增、末边优先级严格更高。证明先归纳总代价，再沿有限的末边优先级递增；无需把历史加进键，但必须用实际被保留的前驱验证剪枝。优先级仅取动作类型和移动牌面，不用列号或槽号。
+   - **两种可执行检查**：`certified_suppression` 对通过普通拖动交换检查、且两个换序方向的中间节点均无额外 B1 提交的候选给出快速证书。`checkedAlternate_superior` 可核对实际发出的两条替代宏边（含自动归约和 B1）、结构化终点及真实代价，未通过就保留原出边。以根部 B1 收集数计入初始 `g`，随后每条宏边代价为 `1 + n_comm`。
+   - **C++ 接入边界**：不能仅凭普通拖动的菱形越过 B1；未能确认 B1 后的替代宏路径时保留原边。根节点无前驱，不做此剪枝。两条替代边必须属于原生成器的规范化宏图。`covers_goal` 和 `relevant_not_cut` 将有目标的预算闭包与可容许的 `g + h` 截断分开：只需覆盖预算内仍可接获胜后缀的边。`FlatDepthTable` 目前用散列判等且会把 `g ≥ 126` 合并编码；无条件精确性要求核对结构键并确保相关代价不截断。超时、内存退出也不算完成最优性证明。
 3. **P2：广义深圳纸牌复杂度定调**
-   - 按上文 P2 完成 `PLANEX-SHENZHEN ∈ NP-complete` 与 `OPT-SHENZHEN` 是 NP-hard 的严谨证明（纸面或 Lean 均可），从理论上封口纯势能/熵减函数极限。
+   - 两条 NP-hard 加强已给出；一般 `PLANEX` 的剩余问题是可逆区段的多项式直径或其他多项式见证。

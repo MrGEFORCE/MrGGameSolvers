@@ -5,6 +5,7 @@
 \usepackage{booktabs}
 \usepackage{multirow}
 \usepackage{needspace}
+\usepackage{placeins}
 \usepackage{cite}
 \usepackage{url}
 \usepackage[hidelinks]{hyperref}
@@ -39,18 +40,20 @@
 \maketitle
 
 \begin{abstract}
-Automatic foundation moves and permanent free-cell locks make shortest-route search in \emph{SHENZHEN I/O} Solitaire sensitive to move order. We formalize its unit-cost transitions in Lean~4 and prove that automatic reduction has a unique normal form and that four symmetry reductions preserve optimal distance. We establish a consistent, admissible lower bound based on exact packing of column-disjoint deadlock rings and show that the packing can be restricted to columns with zero base charge. A second proof establishes that collecting four exposed dragons preserves optimal distance when a free cell already holds one of them. It uses a moving buffer to replay a winning prefix. A three-card counterexample shows that safe foundation moves need not preserve optimality. In a paired evaluation on 1,434 historical deals, the combined C++ solver agreed with the baseline on all solution lengths and unsolvability verdicts. It reduced node expansions by 22.74\%, hash entries by 12.89\%, and aggregate native search time from 286.22 to 275.71~s.
+Automatic foundation moves and permanent free-cell locks make shortest-route search in \emph{SHENZHEN I/O} Solitaire sensitive to move order. In Lean~4, we prove confluence of automatic reduction, correctness of four symmetry reductions, and consistency and admissibility of a lower bound that packs column-disjoint deadlock rings, including pure dragon cycles. We prove that a saturated barrier certifies unsolvability without an empty buffer, and that occupied-slot dragon collection preserves optimal distance. We also give a sufficient condition for partial-order pruning with board-keyed transposition tables and paid dragon-collection macro-steps. For the generalized game, plan existence is NP-hard even for equal-height full-deck deals with three empty free cells, and computing an optimal plan length is NP-hard even given solvability. In a paired evaluation on 1,434 historical deals, our certified C++ solver agreed with the pre-verification baseline on all optimal lengths and unsolvability verdicts. Adding pure-dragon rings, duplicate-first two-stage bound evaluation, incremental hashing, and microarchitectural tuning reduced node expansions by 23.08\%, hash entries by 13.34\%, and aggregate native search time from 286.22 to 164.80~s ($1.74\times$), proving 99.57\% of solvable deals optimal within 2~s.
 \end{abstract}
 
 \begin{IEEEkeywords}
-Solitaire planning, admissible heuristics, deadlock analysis, dominance pruning, formal verification, Lean~4, A* search.
+Solitaire planning, admissible heuristics, deadlock analysis, partial-order reduction, computational complexity, Lean~4.
 \end{IEEEkeywords}
 
 \input{sections/01_introduction}
 \input{sections/02_model}
 \input{sections/03_lower_bound}
 \input{sections/04_dominance}
+\input{sections/04b_complexity}
 \input{sections/05_experiments}
+\FloatBarrier
 \input{sections/06_conclusion}
 
 \Needspace{5\baselineskip}

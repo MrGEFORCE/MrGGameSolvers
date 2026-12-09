@@ -202,6 +202,13 @@ private theorem count_split_top (s : State) (p : Place) (c : Card) :
     (s.at p).count c = (if s.top p == some c then 1 else 0) + (s.at p).tail.count c := by
   cases h : s.at p <;> simp [State.top, h, List.count_cons, Nat.add_comm]
 
+theorem exposedCount_le_count (s : State) (c : Card) : exposedCount s c ≤ s.cards.count c := by
+  rw [exposedCount, countP_sumAt, count_eq_sum]
+  apply sumAt_mono
+  intro p _
+  rw [count_split_top]
+  exact Nat.le_add_right _ _
+
 private theorem sumAt_add (xs : List α) (f g : α → Nat) :
     sumAt xs (fun x => f x + g x) = sumAt xs f + sumAt xs g := by
   induction xs with

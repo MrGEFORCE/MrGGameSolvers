@@ -1,6 +1,6 @@
 # 归档索引
 
-公开的 `experiments/` 按 `YYYYMMDD-HHMMSS-主题` 分目录，保留实验方法、结论和需要共享的脚本。各人的原始 JSONL、截图、数据库和回滚文件保存在各自的数据目录，默认是项目下由 Git 忽略的 `.local-data/`。可通过 `SHENZHEN_DATA_DIR` 选择外部目录，详见 [运行说明](../README.md)。
+公开的 `experiments/` 按 `YYYYMMDD-HHMMSS-主题` 分目录，保留实验方法、结论和需要共享的脚本；所有性能回测与归档均默认遵循 [性能回测规范](../docs/benchmarking.md) 且不得覆盖旧报告。各人的原始 JSONL、截图、数据库和回滚文件保存在各自的数据目录，默认是项目下由 Git 忽略的 `.local-data/`。可通过 `SHENZHEN_DATA_DIR` 选择外部目录，详见 [运行说明](../README.md)。
 
 | 时间 | 实验 |
 | --- | --- |
@@ -23,6 +23,8 @@
 | 2026-12-08 00:41:00 | [离线最优解引擎重构与 1,434 局全量配对回测](experiments/20261208-004100-fast-optimal-prover/README.md) |
 | 2026-12-08 00:59:30 | [生产版 DLL 迁移至 POD + 分层 A* 的 1,566 局全量回测](experiments/20261208-005930-production-replay-fast-dll/README.md) |
 | 2026-12-09 02:05:00 | [Lean 4 形式化认证优化（P1-B 环打包 + B1 强制收集 + Phase-1 安全提交）1,434 局全量配对回测](experiments/20261209-020500-lean-certified-optimizations/README.md) |
+| 2026-12-09 14:55:00 | [CPU 热路径无损工程加速（增量哈希 + 增量下界 + 1024 分片自旋锁）1,434 局全量配对实验](experiments/20261209-145500-hotpath-incremental-spinlock/README.md) |
+| 2026-12-09 20:55:00 | [终版数学下界与 CPU 热路径收官优化（纯字牌环 + 去重优先下界 + x86-64-v3）1,434 局全量配对实验](experiments/20261209-205500-final-math-perf/README.md) |
 
 - [测试用图索引](test-images/README.md) 记录历史截图命名。本地图像保存在数据目录的 `test-images/`。
 - [旧版求解器算法源码归档（2026-12-08）](legacy-solver-20261208/README.md) 保留生产版迁移至 POD + 分层同步 A* 引擎之前的完整 C++ 求解器代码快照。

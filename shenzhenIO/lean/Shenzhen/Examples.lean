@@ -1,5 +1,8 @@
+import Shenzhen.GraphSearchTT
 import Shenzhen.DeadlockBound
 import Shenzhen.SafeCollection
+import Shenzhen.ZeroBufferCheck
+import Shenzhen.PartialOrder
 
 namespace Shenzhen
 
@@ -115,6 +118,55 @@ theorem exact_prefers_two_disjoint_rings : baseLowerBound board = 3 ∧
     maxRingPackBound board = 5 := by decide +kernel
 
 end OverlappingRings
+
+namespace PureDragonCycles
+
+def two : State :=
+  ⟨fun i =>
+    if i = 0 then [.dragon .bai, .dragon .fa]
+    else if i = 1 then [.dragon .fa, .dragon .bai]
+    else if i = 2 || i = 3 then [.dragon .bai]
+    else if i = 4 || i = 5 then [.dragon .fa]
+    else [], fun _ => .empty, true⟩
+
+def three : State :=
+  ⟨fun i =>
+    if i = 0 then [.dragon .bai, .dragon .fa]
+    else if i = 1 then [.dragon .fa, .dragon .zh]
+    else if i = 2 then [.dragon .zh, .dragon .bai]
+    else if i = 3 then [.dragon .bai]
+    else if i = 4 then [.dragon .fa]
+    else if i = 5 then [.dragon .zh]
+    else [], fun j => .hold (.dragon (if j = 0 then .bai else if j = 1 then .fa else .zh)), true⟩
+
+theorem two_tight : ValidState two ∧ baseLowerBound two = 2 ∧ maxRingPackBound two = 3 := by
+  refine ⟨⟨?_, by decide, ?_, by decide⟩, by decide +kernel⟩
+  · intro suit
+    cases suit <;> decide
+  · intro d
+    cases d <;> decide
+
+theorem three_tight : ValidState three ∧ baseLowerBound three = 3 ∧ maxRingPackBound three = 4 := by
+  refine ⟨⟨?_, by decide, ?_, by decide⟩, by decide +kernel⟩
+  · intro suit
+    cases suit <;> decide
+  · intro d
+    cases d <;> decide
+
+theorem two_optimal : WinsIn two 3 ∧ ∀ n, WinsIn two n → 3 ≤ n := by
+  refine ⟨CollectionReplay.winsIn_of_play two [.colToCol 0 6 1, .collect .fa 0, .collect .bai 1]
+    (by decide +kernel), fun n win => ?_⟩
+  rw [← two_tight.2.2]
+  exact maxRingPackBound_admissible two_tight.1 win
+
+theorem three_optimal : WinsIn three 4 ∧ ∀ n, WinsIn three n → 4 ≤ n := by
+  refine ⟨CollectionReplay.winsIn_of_play three
+    [.colToCol 0 6 1, .collect .fa 1, .collect .zh 2, .collect .bai 0]
+    (by decide +kernel), fun n win => ?_⟩
+  rw [← three_tight.2.2]
+  exact maxRingPackBound_admissible three_tight.1 win
+
+end PureDragonCycles
 
 namespace AlreadyChargedMixedRing
 
@@ -302,4 +354,191 @@ theorem occupied_future_slot_replays :
 
 end CollectionReplay
 
+namespace ZeroBufferExamples
+
+private def blockedColumns (i : Col) : List Card :=
+  let suit := if i.val < 4 then Suit.r else .g
+  let rank : Rank := ⟨2 + 2 * (i.val % 4), by omega⟩
+  if i = 0 || i = 4 then [.num suit rank, .num suit 0] else [.num suit rank]
+
+/-- Every exposed number is above a buried ace in its suit. Exposed
+    ranks are odd, so the available supports cannot accept any move. -/
+def frozen : State := ⟨blockedColumns, fun _ => .locked, true⟩
+
+def reservedDragon : State :=
+  ⟨fun i => if i.val < 3 then .dragon .bai :: blockedColumns i else blockedColumns i,
+    fun j => if j = 0 then .hold (.dragon .bai) else .locked, true⟩
+
+def escapesByHome : State :=
+  ⟨fun i =>
+    if i = 0 then [.num .r 2, .num .g 1]
+    else if h : i.val < 7 then [.num .r ⟨i.val + 2, by omega⟩]
+    else [.num .g 2], fun _ => .locked, true⟩
+
+theorem frozen_refuted (n : Nat) : ¬ WinsIn frozen n :=
+  ZeroBuffer.blockedWithoutBuffer_sound (by decide +kernel) n
+
+theorem reserved_dragon_refuted (n : Nat) : ¬ WinsIn reservedDragon n :=
+  ZeroBuffer.blockedWithoutBuffer_sound (by decide +kernel) n
+
+theorem home_opens_buffer : ZeroBuffer.blockedWithoutBuffer escapesByHome = false ∧
+    WinsIn escapesByHome 1 := by
+  exact ⟨by decide +kernel, CollectionReplay.winsIn_of_play escapesByHome [.toHomeCol 0] (by decide +kernel)⟩
+
+end ZeroBufferExamples
+
+namespace PartialOrderExamples
+
+open PartialOrder CollectionReplay
+
+private def a : Action := .colToCol 0 2 1
+private def b : Action := .colToCol 1 3 1
+
+private def board (other : Card) : State :=
+  ⟨fun i =>
+    if i = 0 then [.dragon .bai, .num .r 0]
+    else if i = 1 then [other]
+    else [], fun _ => .empty, true⟩
+
+/-- Moving the dragon exposes the red ace and sends the red three home.
+    The drags have disjoint endpoints, but moving the red three second is illegal. -/
+theorem disjoint_endpoints_do_not_suffice :
+    (play (board (.num .r 2)) [a, b]).isNone = true ∧
+    (play (board (.num .r 2)) [b, a]).isSome = true ∧
+    canSwapDrags (board (.num .r 2)) a b = false := by decide +kernel
+
+/-- Automatic pops outside the opposing drag's endpoints still permit a swap. -/
+theorem unrelated_auto_preserves_diamond : Diamond (board (.dragon .fa)) a b :=
+  canSwapDrags_sound (by decide +kernel)
+
+end PartialOrderExamples
+
 end Shenzhen
+
+
+namespace Shenzhen.ParentPriorityExample
+open PartialOrder CollectionReplay GraphSearchTT.FiniteAudit
+
+private def red (n : Rank) : Card := .num .r n
+private def green (n : Rank) : Card := .num .g n
+/-- Top-first: R7 R6 R9 R8 | G8 G9. The three cells are already locked.
+The two red blockers have to be displaced in that order. -/
+def start : State :=
+  ⟨fun i => if i = 0 then [red 6, red 5, red 8, red 7]
+            else if i = 1 then [green 7, green 8] else [], fun _ => .locked, true⟩
+def middle : State :=
+  ⟨fun i => if i = 0 then [red 8, red 7] else if i = 1 then [green 8] else [],
+    fun _ => .locked, true⟩
+def bad : Action := .colToCol 0 1 1
+def good : Action := .colToCol 0 2 1
+def finish : Action := .colToCol 0 2 1
+
+theorem two_distinct_parents_one_literal_board :
+    step start bad = some middle ∧ step start good = some middle :=
+  ⟨same_step (by decide +kernel), same_step (by decide +kernel)⟩
+
+theorem valid : ValidState start := by
+  refine ⟨?_, by decide, ?_, by intro j; simp [start]⟩
+  · intro suit; cases suit <;> decide
+  · intro d; cases d <;> decide
+
+theorem stable : Stable start := by apply stable_of_find_none; decide
+
+theorem optimal_two : WinsIn start 2 ∧ ∀ n, WinsIn start n → 2 ≤ n := by
+  refine ⟨winsIn_of_play start [good, finish] (by decide +kernel), ?_⟩
+  intro n win
+  have b : fastLowerBound start = 2 := by decide +kernel
+  simpa [b] using fastLowerBound_admissible valid win
+
+/-- Index-free ranking by action type and actual endpoint card identities.
+Only a drag of R7 onto G8 gets the higher priority key 1. -/
+def rank (s : State) : Action → Nat
+  | .colToCol i j _ => if s.top (.col i) = some (red 6) ∧ s.top (.col j) = some (green 7)
+                        then 1 else 0
+  | _ => 0
+
+/-- The deliberately UNSAFE guard exempts non-drags but forgets to ask
+whether the two drags supported a diamond in the actual predecessor. -/
+def allowed (parentRank : Nat) (s : State) (a : Action) : Bool :=
+  match a with
+  | .colToCol .. | .colToFree .. | .freeToCol .. => decide (parentRank ≤ rank s a)
+  | _ => true
+
+theorem different_permissions :
+    allowed (rank start good) middle finish = true ∧
+    allowed (rank start bad) middle finish = false ∧
+    canSwapDrags start bad finish = false := by decide +kernel
+
+/-- If the equal-g TT retained the `bad` arrival to `middle`, that recorded
+rank is used on expansion, independently of which discarded arrival one tests.
+All other first-step boards even get rank zero (the most permissive case).
+Thus the test is an over-approximation of the bad search, not a restricted
+list of hand-picked second moves. -/
+private def afterTie (x : State) : Nat := if same x middle then rank start bad else 0
+
+set_option maxRecDepth 6000 in
+set_option maxHeartbeats 6000000 in
+private theorem audit : noTwo start (fun x b => allowed (afterTie x) x b) = true := by decide +kernel
+
+/-- A state-only equal-g TT retaining the R7→G8 representative misses the
+true optimum under the rank-only rule. The permitted tree branch R7→empty
+would win in 2. The collision is literal equality before column or slot
+canonicalization. No B1 macro fires (no dragons). This shows minimum possible
+*solution horizon*, not minimum number of cards: no depth-one winning move
+can be blocked by a parent at the root. It is NOT a counterexample to checked
+macro diamonds with a strict final-rank improvement. -/
+theorem unsafe_tie_loses_every_two_move_win {a b : Action} {x y : State}
+    (first : step start a = some x) (second : step x b = some y) (won : isGoal y) :
+    allowed (afterTie x) x b = false :=
+  two_guard_rejected (start := start) (x := x) (y := y) (a := a) (b := b)
+    (permit := fun q m => allowed (afterTie q) q m) audit first second won
+
+/-- A one-step winner always survives when the root has no predecessor.
+Thus the witness is minimal in optimal depth for this class of root guards. -/
+def historyAllowed (prev : Option Nat) (s : State) (a : Action) : Bool :=
+  prev.elim true (fun k => allowed k s a)
+
+theorem one_edge_not_pruned (s : State) (a : Action) :
+    historyAllowed none s a = true := rfl
+
+end Shenzhen.ParentPriorityExample
+
+namespace Shenzhen.B1DiamondExample
+open PartialOrder CollectionReplay
+/-- The fourth white dragon is covered by R3. B4 accepts that card.
+The held white dragon can independently move to an empty column. -/
+def start : State := ⟨fun i =>
+  if i = 0 then [.num .r 2, .dragon .bai]
+  else if i = 1 then [.dragon .bai, .num .r 0]
+  else if i = 2 then [.dragon .bai]
+  else if i = 3 then [.num .b 3] else [],
+  fun j => if j = 0 then .hold (.dragon .bai) else .locked, true⟩
+def a : Action := .freeToCol 0 4
+def b : Action := .colToCol 0 3 1
+def collectB1 : Action := .collect .bai 0
+private def b1Ready (s : State) :=
+  (List.finRange 3).any fun j => match s.free j with
+    | .hold (.dragon d) => (step s (.collect d j)).isSome
+    | _ => false
+
+theorem valid : ValidState start := by
+  refine ⟨?_, by decide, ?_, ?_⟩
+  · intro suit; cases suit <;> decide
+  · intro d; cases d <;> decide
+  · decide
+
+theorem stable : Stable start := by apply stable_of_find_none; decide
+
+/-- A raw diamond (even with the preexisting auto-aware guard) is not a
+two-edge B1 macro diamond. After b first, B1 forcibly consumes the held
+dragon, so a cannot be replayed. This disproves the *diamond certificate*
+only; it does not claim loss of the optimal solution under all tie orders. -/
+theorem raw_square_not_a_b1_square :
+    canSwapDrags start a b = true ∧ b1Ready start = false ∧
+    (step start a).map b1Ready = some false ∧
+    (play start [a,b]).map b1Ready = some false ∧
+    (step start b).map (fun t => (b1Ready t,t.free 0)) =
+      some (true,.hold (.dragon .bai)) ∧
+    (play start [b,collectB1]).isSome = true ∧
+    (play start [b,collectB1,a]).isNone = true := by decide +kernel
+end Shenzhen.B1DiamondExample

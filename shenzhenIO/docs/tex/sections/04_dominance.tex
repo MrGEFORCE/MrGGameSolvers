@@ -38,3 +38,51 @@ On the live state with columns $[r_3]$ and $[b_3,g_2]$ and all free cells locked
 \end{proposition}
 
 Here $\mu(s)=2$, so $r_3$ passes the safe-building test. Sending it home leaves the stable column $[b_3,g_2]$. Sending $b_3$ home instead exposes $g_2$, whose automatic removal also makes $r_3$ ready. The outcomes and initial stability are verified in \texttt{HomeCounterexample}. Three cards are minimal in this live model. A winnable state with at most two cards has no dragons. If the only other card is exposed, a flower or the lowest exposed numeric card would already reduce. If the other card is buried beneath the chosen card, sending the chosen card home exposes that last card and normalization finishes. A single exposed numeric card would also already reduce.
+
+
+\subsection{Partial-Order Reduction with Transpositions}
+\label{sec:graph_safe_por}
+
+An order rule valid on the search tree need not survive board-only
+deduplication. Three examples checked in Lean~4 distinguish the failure
+modes. First, drags with disjoint endpoints need not commute: moving a
+dragon exposes $r_1$, and automatic reduction removes the $r_3$ that the
+other drag would move. Second, two different first drags can reach the
+\emph{same} board at $g=1$. In the six-card witness with columns
+$[r_7,r_6,r_9,r_8]$ and $[g_8,g_9]$, keeping the higher-ranked arrival
+($r_7$ onto $g_8$) and forbidding lower-ranked drags removes every
+two-move win, although keeping the other arrival permits one. This is
+minimal in solution length: no parent-based rule is active at the
+root. Third, a commuting pair checked \emph{after} automatic moves may
+cease to commute under B1. One order exposes the fourth copy of a
+dragon and forces collection of the held copy that the next drag
+would have moved.
+
+\begin{theorem}[Board-keyed partial-order reduction]
+\label{thm:graph_safe_por}
+Use exact canonical boards and positive-cost macro edges, each charging
+one initiating action plus the number of forced B1 collections. When
+the stored arrival $p\xrightarrow{a}u$ is used to suppress
+$u\xrightarrow{b}t$, require two legal macro edges from $p$ to the
+same canonical $t$ whose total cost is no larger and whose last
+action has strictly higher rank than $b$. For bounded, relabeling-invariant
+ranks and a complete baseline macro generator, a completed search that
+keeps the minimum $g$ per board preserves the optimal goal cost, independently
+of equal-cost tie choices.
+\end{theorem}
+
+The proof inducts on the cost budget. An edge's positive cost puts
+its source within a smaller budget. Once that source is represented,
+an omitted arrival either has a no-dearer representative at its
+target or can be replaced by an arrival of strictly higher final
+rank. Boundedness terminates this replacement, without requiring
+the table to keep the discarded history. The goal-restricted form
+also permits admissible $g+h$ cuts. In the Lean model, rank uses the
+initiating action type and card identity, not an array index. The
+executable certificate replays the alternative on canonical boards,
+checks that both moves are generated, and compares endpoint, cost,
+and last rank. A cheaper sufficient test uses the automatic-move
+diamond when neither intermediate state requires a B1 commit.
+The result concerns these certified macro transitions; the native
+solver evaluated here does not implement this POR rule.
+

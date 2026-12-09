@@ -12,9 +12,7 @@
 - **文献**：Malte Helmert, *Complexity results for standard benchmark domains in planning*, AIJ 143(2):219–262（[PDF](ref/Complexity%20results%20for%20standard%20benchmark%20domains%20in%20planning.pdf)，Sec. 4.3, Theorem 46, pp. 253–258）。
 - **精确结论**：**固定 4 花色、固定任意常数个暂存格（含 0 个）**，仅允许牌点数上限 $n$ 与列数 $w$ 随输入规模增长，广义 FreeCell 的**可解性判定（`PLANEX`）与有界步数判定（`PLANLEN`）均为 NP-complete**。
 - **证明要点**：从 3-SAT 构造多项式规约——用 2 组交替叠放柱做变量赋值选通器、用 6 列子句组件控制通往大列顶牌的唯一钥匙；且论文明确指出除有限牌副（固定 $n$ 下的平凡 $O(1)$）外，没有已知的非平凡多项式可解子类。
-- **对深圳纸牌的直接含义**：
-  - 广义深圳纸牌（3 花色、常数暂存格、加字牌锁格机制）的**可解性判定本身也是 NP-complete**，并非存在“不搜索就能多项式时间直接算出有无解的解析公式”。
-  - 所谓“可解性判定是可计算的（decidable）”是因为标准局固定 40 张牌状态空间有限；在实际工程上，**判定有无解仍须依靠搜索，但可以用比求最优解更激进的「仅保可解性支配剪枝」大幅提速**（见第 1.4 节与第 4 节）。
+- **深圳纸牌的复杂度**：[三花色直接规约](generalized_complexity.md) 证明合法局面 `PLANEX` 和含无解判定的 `OPT` 为 NP-hard，一元预算 `PLANLEN` 为 NP-complete。一般 `PLANEX` 的已知上界为 PSPACE。
 
 ### 1.2 Gupta & Nau (1992) — 积木世界最优解的 NP-难性与死锁本质
 - **文献**：Naresh Gupta & Dana S. Nau, *On the Complexity of Blocks-World Planning*, AIJ 56(2–3):223–254（[PDF](ref/On%20the%20Complexity%20of%20Blocks-World%20Planning.pdf)）。
@@ -48,8 +46,8 @@
 ## 2. 熵（势能函数）视角与神经网络（NN）的结合
 
 ### 2.1 理论边界：为什么不存在多项式时间的“纯熵减解析解”？
-- 若把牌局混乱度定义为势能函数（熵）$\Phi: \text{State} \to \mathbb{R}_{\ge 0}$，希望每步只走 $\Phi(s') < \Phi(s)$ 就必达最优解，这要求 $\Phi$ **既无局部极小值（活化能势垒），又不把状态引入不可逆死胡同**。
-- 满足这一性质的 $\Phi$ 本质上就是精确最优剩余步数 $h^*(s)$（Bellman 最优价值函数）。但在 NP-hard 问题上，精确计算 $h^*(s)$ 本身是 NP-hard 的；因此不存在通用的多项式时间“纯熵减导航函数”。
+- 若可用多项式时间从每个可解非终局选出保可解性的降势动作，而且下降步数有多项式上界，则逐步执行并在该上界内检查终局，就可多项式时间判定 `PLANEX`。由三花色规约可知，这组条件同时成立将推出 $\mathrm P=\mathrm{NP}$。
+- 保可解性与保最优性是不同要求。下降步数的界也需要独立证明，例如取值范围有多项式上界的非负整数势能。
 - 纸牌中的死锁解耦动作（拆散有序串、临时占 `free` 格）在局部上天然表现为**“支付活化能（熵增）”**，跨过势垒后才进入 `auto_reduce` 级联的大幅熵减。
 
 ### 2.2 实践价值：熵作为 NN 训练目标与平均态软导航
@@ -75,8 +73,8 @@
 3. **✅ 环打包已封口 / ⏳ 死局松弛待续 · 含字牌跨列死锁环下界 & $k$-Buffer 死局松弛**
    - **已完成**：[DeadlockBound.lean](../lean/Shenzhen/DeadlockBound.lean) 已证明涵盖低点数 2/3 列环与含字牌 2 列混合环的精确列不交环打包下界 `maxRingPackBound_consistent`（及与静态 `+1` 兜底取 `max` 的 `fastLowerBound_with_fallback_consistent`），并利用无标记列精确等价命题落地至 C++ 8-bit 掩码求值器；
    - **后续方向**：补齐纯字牌跨列环（`dragonOverDragon`）、将现有 0-buffer 死局松弛 `fast_blocked_without_buffer` 形式化进 Lean 4，并探索结合暂存格容量守恒的 1-buffer 死局判据。
-4. **⏳ 下一阶段 · 偏序规约（Partial-Order Reduction / 动作交换律）**
-   - 对作用于互不相交列/暂存格且不互相影响 `auto_reduce` 条件的连续独立动作，证明在最优解中总可重排为固定规范次序（Canonical Action Order），直接消除多步独立操作的 $k!$ 排列冗余。
+4. **✅ 拖动交换和路线规约已机检 · 偏序规约（Partial-Order Reduction）**
+   - [PartialOrder.lean](../lean/Shenzhen/PartialOrder.lean) 证明通过 `canSwapDrags` 的相邻逆序动作可交换，保持终态和路线长度。原生搜索采用前驱相关剪枝时，去重还需处理前驱上下文。
 
 ---
 

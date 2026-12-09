@@ -107,15 +107,22 @@ private def dragonOver (d : Dragon) (e : Cover) : Bool :=
   | .num _ _ => e.upper == .dragon d
   | _ => false
 
+private def dragonOverDragon (e : Cover) : Bool :=
+  match e.upper, e.lower with
+  | .dragon _, .dragon _ => true
+  | _, _ => false
+
 private def pairLists (as bs : List Cover) : List (List Cover) :=
   as.flatMap fun a => bs.map fun b => [a, b]
 
 private def tripleLists (xs : List Cover) : List (List Cover) :=
   xs.flatMap fun a => xs.flatMap fun b => xs.map fun c => [a, b, c]
 
+private def pairsAndTriples (xs : List Cover) : List (List Cover) :=
+  pairLists xs xs ++ tripleLists xs
+
 private def candidatesForRings (all : List Cover) : List (List Cover) :=
-  let lows := all.filter lowCover
-  pairLists lows lows ++ tripleLists lows ++
+  pairsAndTriples (all.filter lowCover) ++ pairsAndTriples (all.filter dragonOverDragon) ++
     [Dragon.bai, .fa, .zh].flatMap fun d =>
       pairLists (all.filter (numericOver d)) (all.filter (dragonOver d))
 
@@ -128,20 +135,24 @@ private theorem from_pairLists {as bs xs : List Cover} (h : xs ∈ pairLists as 
   · exact .inl ha
   · exact .inr hb
 
+private theorem from_pairsAndTriples {pool xs : List Cover} (h : xs ∈ pairsAndTriples pool)
+    {e : Cover} (mem : e ∈ xs) : e ∈ pool := by
+  rcases List.mem_append.mp h with pair | triple
+  · exact (from_pairLists pair mem).elim id id
+  · obtain ⟨a, ha, rest⟩ := List.mem_flatMap.mp triple
+    obtain ⟨b, hb, rest⟩ := List.mem_flatMap.mp rest
+    obtain ⟨c, hc, rfl⟩ := List.mem_map.mp rest
+    simp at mem
+    rcases mem with rfl | rfl | rfl <;> assumption
+
 private theorem ring_candidate_covers {all xs : List Cover} (h : xs ∈ candidatesForRings all)
     {e : Cover} (mem : e ∈ xs) : e ∈ all := by
   have from_filter : ∀ (p : Cover → Bool), e ∈ all.filter p → e ∈ all :=
     fun _ placed => (List.mem_filter.mp placed).1
   simp only [candidatesForRings, List.mem_append] at h
-  rcases h with (two | three) | mixed
-  · rcases from_pairLists two mem with left | right
-    · exact from_filter _ left
-    · exact from_filter _ right
-  · obtain ⟨a, ha, rest⟩ := List.mem_flatMap.mp three
-    obtain ⟨b, hb, rest⟩ := List.mem_flatMap.mp rest
-    obtain ⟨c, hc, rfl⟩ := List.mem_map.mp rest
-    simp at mem
-    rcases mem with rfl | rfl | rfl <;> exact from_filter _ (by assumption)
+  rcases h with (low | dragons) | mixed
+  · exact from_filter _ (from_pairsAndTriples low mem)
+  · exact from_filter _ (from_pairsAndTriples dragons mem)
   · obtain ⟨d, _, pairs⟩ := List.mem_flatMap.mp mixed
     rcases from_pairLists pairs mem with left | right
     · exact from_filter _ left
@@ -159,15 +170,22 @@ private theorem candidates_transport {as bs xs : List Cover} (mem : xs ∈ candi
     obtain ⟨b, hb, rfl⟩ := List.mem_map.mp tail
     exact List.mem_flatMap.mpr ⟨a, filter_kept (by simp) ha,
       List.mem_map.mpr ⟨b, filter_kept (by simp) hb, rfl⟩⟩
+  have same_pool_kept : ∀ {test : Cover → Bool}, xs ∈ pairsAndTriples (as.filter test) →
+      xs ∈ pairsAndTriples (bs.filter test) := by
+    intro test h
+    apply List.mem_append.mpr
+    rcases List.mem_append.mp h with two | three
+    · exact .inl (pair_kept two)
+    · obtain ⟨a, ha, tail⟩ := List.mem_flatMap.mp three
+      obtain ⟨b, hb, tail⟩ := List.mem_flatMap.mp tail
+      obtain ⟨c, hc, rfl⟩ := List.mem_map.mp tail
+      exact .inr (List.mem_flatMap.mpr ⟨a, filter_kept (by simp) ha,
+        List.mem_flatMap.mpr ⟨b, filter_kept (by simp) hb,
+          List.mem_map.mpr ⟨c, filter_kept (by simp) hc, rfl⟩⟩⟩)
   simp only [candidatesForRings, List.mem_append] at mem ⊢
-  rcases mem with (two | three) | mixed
-  · exact .inl (.inl (pair_kept two))
-  · obtain ⟨a, ha, tail⟩ := List.mem_flatMap.mp three
-    obtain ⟨b, hb, tail⟩ := List.mem_flatMap.mp tail
-    obtain ⟨c, hc, rfl⟩ := List.mem_map.mp tail
-    exact .inl (.inr (List.mem_flatMap.mpr ⟨a, filter_kept (by simp) ha,
-      List.mem_flatMap.mpr ⟨b, filter_kept (by simp) hb,
-        List.mem_map.mpr ⟨c, filter_kept (by simp) hc, rfl⟩⟩⟩))
+  rcases mem with (low | dragons) | mixed
+  · exact .inl (.inl (same_pool_kept low))
+  · exact .inl (.inr (same_pool_kept dragons))
   · obtain ⟨d, hd, pairs⟩ := List.mem_flatMap.mp mixed
     exact .inr (List.mem_flatMap.mpr ⟨d, hd, pair_kept pairs⟩)
 

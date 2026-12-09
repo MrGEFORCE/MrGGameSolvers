@@ -1,65 +1,79 @@
 \section{Implementation and Empirical Evaluation}
 \label{sec:experiments}
 
+\begin{table*}[!t]
+\centering
+\setlength{\tabcolsep}{4.8pt}
+\caption{Full 1,434-Deal Paired Comparison: Pre-Verification Baseline ($\BaseLB$ Only), Lean-Certified Engine, and Final Certified + Hot-Path Engine}
+\label{tab:full_1434}
+\begin{tabular}{@{}lrrrrrrrrrr@{}}
+\toprule
+\multirow{2}{*}{Difficulty Stratum} & \multirow{2}{*}{Deals} & \multicolumn{3}{c}{Native Time (s)} & \multirow{2}{*}{Speedup} & \multicolumn{2}{c}{Expanded ($\times 10^6$)} & \multirow{2}{*}{Exp.\ Red.} & \multicolumn{2}{c}{Hash ($\times 10^6$)} \\
+\cmidrule(lr){3-5} \cmidrule(lr){7-8} \cmidrule(lr){10-11}
+ & & Base & Cert. & Final & (vs.\ Base) & Base & Final & & Base & Final \\
+\midrule
+Easy ($< 50\text{ ms}$) & 675 & 15.01 & 15.20 & \textbf{9.92} & $\mathbf{1.514\times}$ & 17.37 & \textbf{12.77} & $\mathbf{1.360\times}$ & 36.43 & \textbf{30.38} \\
+Medium ($50\text{--}500\text{ ms}$) & 588 & 96.70 & 92.30 & \textbf{56.18} & $\mathbf{1.721\times}$ & 153.38 & \textbf{116.53} & $\mathbf{1.316\times}$ & 281.86 & \textbf{239.67} \\
+Hard ($500\text{--}2000\text{ ms}$) & 102 & 98.94 & 95.64 & \textbf{55.75} & $\mathbf{1.775\times}$ & 153.90 & \textbf{118.16} & $\mathbf{1.302\times}$ & 261.94 & \textbf{229.24} \\
+Very Hard ($\ge 2000\text{ ms}$, Top 20) & 20 & 73.75 & 71.00 & \textbf{41.51} & $\mathbf{1.777\times}$ & 104.01 & \textbf{82.26} & $\mathbf{1.264\times}$ & 165.14 & \textbf{146.65} \\
+Unsolvable (\texttt{no\_solution}) & 49 & 1.82 & 1.57 & \textbf{1.45} & $\mathbf{1.255\times}$ & --- & --- & --- & $4.27^\dagger$ & $\mathbf{3.99}^\dagger$ \\
+\midrule
+\textbf{All Historical Deals} & \textbf{1,434} & \textbf{286.22} & \textbf{275.71} & \textbf{164.80} & $\mathbf{1.737\times}$ & \textbf{428.66} & \textbf{329.72} & $\mathbf{1.300\times}$ & \textbf{745.38} & \textbf{645.93} \\
+\bottomrule
+\end{tabular}
+
+\vspace{3pt}
+\begin{minipage}{0.96\textwidth}
+\footnotesize $^\dagger$Phase-1 hash entries for unsolvable deals. Across all 1,434 deals: 0 optimality/solvability mismatches; batch wall time $299.7\text{ s} \to 285.9\text{ s} \to 175.8\text{ s}$ ($1.705\times$); median internal time $49.78 \to 30.83\text{ ms}$; P99 $2519 \to 1427.7\text{ ms}$; optimal proofs within $2000\text{ ms}$: $98.56\% \to 99.57\%$ ($1379/1385$); max peak commit $2547.2 \to 2276.5\text{ MiB}$.
+\end{minipage}
+\end{table*}
+
+\begin{figure*}[!t]
+\centering
+\includegraphics[width=0.96\textwidth]{figures/fig_perf_comparison.pdf}
+\caption{Paired empirical evaluation across the 1,385 solvable historical deals~\cite{shenzhen2026archive}. (a)~Cumulative distribution of per-deal native solver time (monotonic \texttt{steady\_clock}, isolated sequential subprocess per deal) comparing the pre-verification baseline, the Lean-certified algorithmic build, and the final certified + hot-path build. (b)~Per-stratum runtime speedup and second-phase node-expansion reduction of the final build relative to the pre-verification baseline.}
+\label{fig:perf_comparison}
+\end{figure*}
+
 \subsection{Implementation and Verification Boundary}
 
-The Lean reference uses version 4.36.0. Table~\ref{tab:lean_modules} gives the reported proof-corpus inventory. The build is checked with \texttt{lake build}. The reported theorems have no proof placeholders and depend only on Lean's standard axioms. The native runtime implements the certified rules in a separate C++ state machine. Validation combines a mirror comparison of the evaluator with an end-to-end comparison of solution lengths and unsolvability verdicts.
+The Lean reference uses version 4.36.0. Table~\ref{tab:lean_modules} lists the 21 game-specific modules, excluding the library entry point and the generic route-optimality file. The build is checked with \texttt{lake build}. The reported theorems have no proof placeholders and depend only on Lean's standard axioms. The native solver uses a separate C++ state machine.
 
-The solver first obtains an incumbent route or exhausts the first-solution search. This phase fuses automatic reduction, an adapted safe-foundation rule, and occupied-slot dragon collection. The second phase proves the incumbent length using level-synchronous A*, with frontiers ordered by $(f,g)$ and a 512-shard transposition table with 16-byte entries. It uses the dragon rule of Theorem~\ref{thm:b1_optimal} for all paid forced commitments. When a child enables $k$ successive collections, the search stores the last normalized child at cost $g+1+k$ and records each action for reconstruction. Intermediate table entries are redundant because each commitment retains a shortest continuation.
+The solver first obtains an incumbent route or exhausts the first-solution search. This phase fuses automatic reduction, an adapted safe-foundation rule, and occupied-slot dragon collection. The second phase proves the incumbent length using level-synchronous A*, with frontiers ordered by $(f,g)$ and a sharded flat open-addressing transposition table (16-byte entries storing 121-bit canonical hashes and 7-bit depths). It uses the dragon rule of Theorem~\ref{thm:b1_optimal} for all paid forced commitments: when a child enables $k$ successive collections, the search stores the last normalized child at cost $g+1+k$ and records each action for reconstruction. Intermediate table entries are redundant because each commitment retains a shortest continuation.
 
 \begin{table}[!t]
 \centering
 \scriptsize
 \setlength{\tabcolsep}{3.5pt}
-\caption{Summary of Lean~4 Formal Verification Modules (Zero Unproven Placeholders or Custom Axioms)}
+\caption{Lean~4 Game Modules (No Proof Placeholders or Custom Axioms)}
 \label{tab:lean_modules}
 \begin{tabular}{@{}llr@{}}
 \toprule
-Module & Key Certified Theorems & LOC \\
+Component & Main Verification Result & Modules \\
 \midrule
-\texttt{Basic} & Rules, \texttt{ValidState}, \texttt{WinsIn} & 413 \\
-\texttt{AutoReduce} & Termination, confluence, equivariance & 436 \\
-\texttt{LowerBound} & \texttt{baseLowerBound\_applyAction}, consistency & 497 \\
-\texttt{Symmetry} & 4 symmetry rules, \texttt{step\_keeps\_pack\_or\_pays} & 477 \\
-\texttt{DeadlockBound} & \texttt{maxRingPackBound\_consistent}, fallback & 452 \\
-\texttt{SafeCollection} & \texttt{b1\_optimal}, \texttt{b1\_winnable}, slot reindex & 446 \\
-\texttt{Collection/*} & 6 helpers (dynamic buffer \& replay) & 1,735 \\
-\texttt{Examples} & Rings, \texttt{HomeCounterexample}, replay & 236 \\
+Rules and symmetry & Confluent reduction, relabeling & 3 \\
+Lower bounds & Consistency and admissibility & 2 \\
+Collection & Shortest-path preservation & 7 \\
+Zero buffer & Closed-barrier certificate & 4 \\
+Partial orders & Graph-search optimality & 3 \\
+Dragon capacity & Slot-capacity invariant & 1 \\
+Examples & Tight bounds and counterexamples & 1 \\
+\midrule
+Total & & 21 \\
 \bottomrule
 \end{tabular}
 \end{table}
 
-The lower-bound evaluator scans columns bottom-up to find the base count and the uncharged columns of Proposition~\ref{prop:uncharged_eq}. It computes the maximum cardinality with eight-bit column masks for pairs and triples. If a ring is packed, its contribution is already at least the one-unit fallback. Otherwise a static test checks for a possible base-decreasing move. The incumbent cutoff permits returning the base value as soon as it alone entails pruning. A brute-force mirror check in the experiment covered 46,228 states and 272,157 transitions, with no reported value mismatches or consistency violations~\cite{shenzhen2026archive}.
+The lower-bound evaluator computes column run bounds and the uncharged columns of Proposition~\ref{prop:uncharged_eq}, then packs column-disjoint two- and three-column rings over all three certified families---low-rank numeric cycles, pure-dragon cycles, and mixed dragon--number pairs---using eight-bit column masks. If no ring is packed, a static test checks for a base-decreasing first move.
+
+To close the gap between expansion reduction and wall-clock latency observed in the initial Lean-certified build, the final C++ engine introduces six lossless hot-path refinements: (i)~1,024 cache-line-aligned shards with true TTAS spinlocks and demand-summed table sizes; (ii)~a commutative 128-bit column-multiset hash updated in $O(1)$ across the one or two modified columns; (iii)~per-column incremental base bounds with an 18-bit ring-feature cache per column; (iv)~duplicate-first two-stage evaluation, which checks the cheap incremental base cutoff and probes the transposition table before running the zero-buffer relaxation, cached ring packing, or static fallback on the roughly 30\% surviving children; (v)~a stable-parent fast path skipping automatic reduction on free-to-column moves and non-triggering column drags; and (vi)~pure-dragon ring integration compiled with \texttt{-march=x86-64-v3}. Differential checks verified exact parity against the brute-force mirror evaluator (46,228 states, 272,157 transitions), against the Lean pure-dragon tight witnesses, and across 60,819 randomized transitions (including 363 B1 commitments and 9,351 ring hits) with zero mismatches~\cite{shenzhen2026archive}.
 
 \subsection{Paired Full-Corpus Evaluation}
 
-The paired experiment~\cite{shenzhen2026archive} uses the same 1,434 historical deals for both configurations. The baseline uses the same plain-data state representation and level-synchronous prover with the base bound \(\BaseLB\). The comparison enables the fused first-phase commitments, the static fallback, the ring pack, and the second-phase B1 commitments together. Both runs use a 600-s cap per deal, a memory limit of one quarter of physical RAM, and a 10-ms first-phase parallelization threshold with up to 10 workers. Difficulty strata use baseline native search time on the 1,385 solvable deals. The 49 exhausted unsolvable deals form a separate group.
-
-\begin{table*}[!t]
-\centering
-\caption{Full 1,434-Deal Paired Comparison: Pre-Verification Baseline ($\BaseLB$ Only) vs.\ Lean-Certified Solver ($\FullLB$ + B1 + Phase-1 Commit)}
-\label{tab:full_1434}
-\begin{tabular}{@{}lrrrrrrrrr@{}}
-\toprule
-\multirow{2}{*}{Difficulty Stratum} & \multirow{2}{*}{Deals} & \multicolumn{2}{c}{Native Time (s)} & \multirow{2}{*}{Speedup} & \multicolumn{2}{c}{Expanded States ($\times 10^6$)} & \multirow{2}{*}{Exp.\ Red.} & \multicolumn{2}{c}{Hash Entries ($\times 10^6$)} \\
-\cmidrule(lr){3-4} \cmidrule(lr){6-7} \cmidrule(lr){9-10}
- & & Base & Cert. & & Base & Cert. & & Base & Cert. \\
-\midrule
-Easy ($< 50\text{ ms}$) & 675 & 15.01 & 15.20 & $0.988\times$ & 17.37 & \textbf{12.81} & $\mathbf{1.356\times}$ & 36.43 & \textbf{30.44} \\
-Medium ($50\text{--}500\text{ ms}$) & 588 & 96.70 & \textbf{92.30} & $\mathbf{1.048\times}$ & 153.38 & \textbf{116.90} & $\mathbf{1.312\times}$ & 281.86 & \textbf{240.35} \\
-Hard ($500\text{--}2000\text{ ms}$) & 102 & 98.94 & \textbf{95.64} & $\mathbf{1.034\times}$ & 153.90 & \textbf{118.92} & $\mathbf{1.294\times}$ & 261.94 & \textbf{231.20} \\
-Very Hard ($\ge 2000\text{ ms}$, Top 20) & 20 & 73.75 & \textbf{71.00} & $\mathbf{1.039\times}$ & 104.01 & \textbf{82.53} & $\mathbf{1.260\times}$ & 165.14 & \textbf{147.28} \\
-Unsolvable (\texttt{no\_solution}) & 49 & 1.82 & \textbf{1.57} & $\mathbf{1.163\times}$ & --- & --- & --- & $4.27^\dagger$ & $\mathbf{3.99}^\dagger$ \\
-\midrule
-\textbf{All Historical Deals} & \textbf{1,434} & \textbf{286.22} & \textbf{275.71} & $\mathbf{1.038\times}$ & \textbf{428.66} & \textbf{331.16} & $\mathbf{1.294\times}$ & \textbf{745.38} & \textbf{649.27} \\
-\bottomrule
-\multicolumn{10}{l}{\footnotesize $^\dagger$Phase-1 hash entries for unsolvable deals. Across all 1,434 deals: 0 optimality/solvability mismatches; batch wall time $299.7\text{ s} \to 285.9\text{ s}$ ($1.048\times$);} \\
-\multicolumn{10}{l}{\footnotesize Phase-1 first-solution time $4.66\text{ s} \to 3.76\text{ s}$ ($1.238\times$); worst-case peak commit memory $2547.2 \to 2240.7\text{ MiB}$ ($-12.0\%$).}
-\end{tabular}
-\end{table*}
+The paired evaluation~\cite{shenzhen2026archive} runs the same 1,434 historical deals across three builds on the same machine: the pre-verification baseline ($\BaseLB$ only), the initial Lean-certified algorithmic build (low-rank/mixed ring packing, static fallback, and B1 commitments), and the final certified + hot-path build (adding pure-dragon rings and the six hot-path optimizations). Every deal runs sequentially in an isolated subprocess with identical configuration (600-s per-deal cap, one quarter of physical RAM, 10-ms first-phase switch, up to 10 workers), timing only internal solver execution with \texttt{chrono::steady\_clock} and separating optimal, unsolvable, and end-to-end batch wall metrics. Difficulty strata are fixed by baseline native search time on the 1,385 solvable deals, with the 49 exhausted unsolvable deals reported separately.
 
 \subsection{Results and Interpretation}
 
-Table~\ref{tab:full_1434} shows agreement on all 1,385 optimal lengths and all 49 unsolvability verdicts. The archive reports independent legality checks of the returned routes. Second-phase expansions decrease for 1,383 of the solvable deals, with a reduction of 97.5 million in aggregate. Deduplication entries in that phase decrease by 96.1 million. For the hardest 20 deals the median peak commit drops from 793.0 to 655.6 MiB. The median in the hard stratum changes from 252.2 to 253.3 MiB, so the memory improvement is stronger in the upper tail than in every stratum.
+Table~\ref{tab:full_1434} and Fig.~\ref{fig:perf_comparison} summarize the paired results. All three builds agree on every optimal route length (1,385 deals) and every unsolvability verdict (49 deals), with independent legality verification on all returned routes.
 
-The combined change reduces native search time by 10.51 s and batch wall time by 13.8 s. The easy stratum illustrates the gap between work and runtime. Expansions fall from 17.37 to 12.81 million while native time rises from 15.01 to 15.20 s. The archive attributes this gap to fixed per-deal costs and to evaluating the stronger bound before deduplication. The paired design measures the joint effect on the historical corpus. Estimating per-rule contributions would require ablations, and extrapolating to random deals would require a separately sampled corpus.
+In the initial Lean-certified build, search work dropped sharply---22.74\% fewer expansions and 12.89\% fewer hash entries---yet aggregate native time fell only 3.67\% (286.22 to 275.71~s), and easy deals slowed slightly ($0.988\times$) because the stronger ring bound was evaluated on every generated child prior to deduplication. Deferring the dead-end, ring-packing, and fallback checks past transposition-table admission, caching per-column ring bits, and incorporating pure-dragon rings resolves this overhead completely while further tightening the search tree: relative to the pre-verification baseline, the final build cuts aggregate native search time from 286.22 to 164.80~s ($1.737\times$; batch wall time 299.7 to 175.8~s), improves every solvable stratum ($1.514\times$ on easy deals up to $1.777\times$ on the top-20 hardest deals, and $1.963\times$ on the single hardest deal from 10.21 to 5.20~s), and raises the fraction of solvable deals proved optimal within a 2-s real-time budget from 98.56\% to 99.57\% (1,379/1,385). Pure-dragon rings additionally eliminate 1.44 million expansions and 3.35 million hash entries beyond the initial certified build (reaching 23.08\% and 13.34\% total reductions), lowering worst-case peak commit memory from 2,547.2 to 2,276.5~MiB. The paired design measures these combined effects on the historical corpus; isolating individual hot-path factors or generalizing to uniformly sampled random deals requires separate ablation and sampling studies.

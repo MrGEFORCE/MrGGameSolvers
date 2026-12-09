@@ -25,7 +25,7 @@ The raw-action proof groups the six actions by their effects. A transfer removes
 
 \subsection{Exact Column-Disjoint Ring Packing}
 
-A \texttt{Cover} records an adjacent upper and lower card in a column. In a \texttt{ClosedRing}, each upper card is blocked by the lower card of some cover in the same certificate. For two numeric cards, \texttt{blocksReady} uses either a smaller rank of the same suit or a lower rank $b$ such that the upper rank exceeds $\max\{2,b\}$. For two dragons it uses equal types, since a buried copy prevents collection. The candidate generator \texttt{allStaticRings} tests pairs and triples of rank-2-over-rank-1 covers and pairs consisting of a numeric card over a dragon and a dragon of the same type over a numeric card. The covers within each candidate must occupy distinct columns and satisfy the closure condition. This adapts deadlock certificates~\cite{paul2016optimal} to both free automatic moves and grouped dragon removals.
+A \texttt{Cover} records an adjacent upper and lower card in a column. In a \texttt{ClosedRing}, each upper card is blocked by the lower card of some cover in the same certificate. For two numeric cards, \texttt{blocksReady} uses either a smaller rank of the same suit or a lower rank $b$ such that the upper rank exceeds $\max\{2,b\}$. For two dragons it uses equal types, since a buried copy prevents collection. The Lean generator \texttt{allStaticRings} tests pairs and triples of rank-2-over-rank-1 covers, mixed pairs (a number over a dragon and a dragon of the same type over a number), and pairs and triples of \texttt{dragonOverDragon} covers. The last family includes mutual blocking across two columns and directed cycles of all three dragon colors. Covers must occupy distinct columns and satisfy closure. This adapts deadlock certificates~\cite{paul2016optimal} to free automatic moves and grouped dragon removals.
 
 Let $\mathcal R(s)$ be the candidate family and $C(r)$ the columns of candidate $r$. A pack $P$ is a subset with pairwise disjoint column sets. The function \texttt{ringPackValue} assigns it the score
 \begin{align}
@@ -46,7 +46,9 @@ This reserves the columns of each chosen ring for its one-move charge. The refer
 For any valid $s$ and legal edge $\Step(s,a)=\mathrm{some}(t)$, \(\RingLB(s)\le\RingLB(t)+1\). The ring bound and its maximum with the one-step lookahead bound are both admissible and consistent.
 \end{theorem}
 
-The transport lemma \texttt{step\_keeps\_pack\_or\_pays} carries a pack $P$ across an edge as a surviving subpack $P'$ with $V_s(P)\le V_t(P')+1$. A transfer or home move can discard a ring only if it touches the source column, and at most one ring touches that column. If a ring is discarded, the source run count had been excluded from $V_s(P)$. If no ring is discarded, the only possible loss is one source-run charge. A collection preserves all covers and pays at most one dragon-group charge. Automatic pops preserve the covers and the score components. The retained adjacent pairs remain eligible for enumeration in $t$ by \texttt{retained\_mem\_candidates}. Applying transport to a maximizing $P$ gives $V_t(P')\le\RingLB(t)$ and hence \texttt{maxRingPackBound\_consistent}. The goal has value zero, and the same transport argument gives admissibility by induction.
+The transport lemma carries a pack $P$ across a move as a surviving subpack $P'$ with $V_s(P)\le V_t(P')+1$. A transfer or home move discards at most the ring using its source column, whose run charge was already excluded. If no ring is discarded, the loss is at most one source-run charge. A dragon collection preserves the covers and pays at most one group charge; automatic pops preserve covers and scores. The surviving rings remain eligible for enumeration. For a maximizing $P$, $V_t(P')\le\RingLB(t)$ proves consistency. The Lean theorems
+\texttt{maxRingPackBound\_consistent} and
+\texttt{maxRingPackBound\_admissible} cover the entire candidate family. The maximum with the fallback inherits both properties.
 
 For the fallback, \texttt{extraLookaheadBound} adds one to \(\BaseLB\) when no legal first action decreases it. When this test succeeds, the extra unit pays for the first move and the successor still has at least the original base charge. Otherwise base consistency suffices. With the same goal and non-goal conventions as the base bound, this yields the consistent \texttt{fastLowerBound\_lookahead}. Taking the maximum with \(\RingLB\) gives \(\FullLB\), implemented in Lean by \texttt{fastLowerBound\_with\_fallback}.
 
@@ -70,3 +72,14 @@ V_s(P)&\le V_s(P_0)=\BaseLB(s)+|P_0|,\\
 \end{aligned}
 \]
 \end{proof}
+
+\paragraph{Tight pure-dragon instances}
+Writing columns top first, the two-color witness has covers $[D_1,D_2]$ and $[D_2,D_1]$ and two more singletons of each type. The three-color witness has covers $[D_1,D_2]$, $[D_2,D_3]$, and $[D_3,D_1]$, with a singleton and a free-cell copy of each type. Moving the first exposed $D_1$ to an empty column permits all remaining collections, in the order $D_2,D_3,D_1$ for the three-color witness. In the two cases the ring bound raises the base value from 2 to 3 and from 3 to 4, respectively. The Lean examples certify both routes and the matching lower bounds.
+
+\subsection{Zero-Buffer Dead-End Certificate}
+\label{sec:zerobuffer}
+
+With no empty column or free cell, a separate relaxation can certify unsolvability. Its barrier records frozen column suffixes, fixed or reserved cells, and numeric cards that may supply stacking support. A pass adds exposed numeric support, reserves eligible dragon cells, and trims prefixes that the relaxation may remove or transfer. If a buffer may open, it returns no certificate. The loop \texttt{saturateUntilStop} repeats only when the column scan trims at least one card. Thus $T=\sum_c |L_c|$, the total size of the remaining tableau suffixes, strictly decreases on each continuing pass.
+
+For a valid input $s$, Lean proves that a successful stop yields a barrier that is both closed and covers $s$ (i.e., \texttt{Closed} and \texttt{Covers}). Closure keeps every frozen suffix nonempty under legal moves; the coverage invariant allows loose cards above these suffixes and accounts for the reserved cells. Every reachable state remains covered, so no state on a legal route can have all columns empty. Consequently $\neg\WinsIn(s,n)$ for every $n$. This certifies the Lean model, not the separate C++ implementation.
+

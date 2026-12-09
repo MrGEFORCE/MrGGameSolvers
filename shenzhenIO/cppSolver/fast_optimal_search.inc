@@ -8,8 +8,42 @@
 
 namespace fast_solver {
 
+class SpinLock {
+    atomic<uint8_t> flag{0};
+
+public:
+    inline void lock() {
+        int spins = 0;
+        while (true) {
+            if (flag.exchange(1, memory_order_acquire) == 0) return;
+            while (flag.load(memory_order_relaxed) != 0) {
+                if (++spins < 64) {
+#if defined(__x86_64__) || defined(_M_X64) || defined(__i386__)
+                    __builtin_ia32_pause();
+#endif
+                } else {
+                    this_thread::yield();
+                }
+            }
+        }
+    }
+
+    inline void unlock() {
+        flag.store(0, memory_order_release);
+    }
+};
+
+struct SpinGuard {
+    SpinLock& lk;
+    explicit inline SpinGuard(SpinLock& l) : lk(l) { lk.lock(); }
+    inline ~SpinGuard() { lk.unlock(); }
+    SpinGuard(const SpinGuard&) = delete;
+    SpinGuard& operator=(const SpinGuard&) = delete;
+};
+
 class FlatDepthTable {
-    static constexpr size_t NUM_SHARDS = 512;
+    static constexpr size_t NUM_SHARDS = 1024;
+    static constexpr size_t SHARD_SHIFT = 10;
     static constexpr size_t SHARD_MASK = NUM_SHARDS - 1;
     static constexpr uint64_t DEPTH_MASK = 0x7Full;
     static constexpr uint64_t HASH2_MASK = ~DEPTH_MASK;
@@ -20,17 +54,17 @@ class FlatDepthTable {
     };
 
     struct alignas(64) Shard {
-        mutex lock;
+        SpinLock lock;
         vector<Slot> slots;
         size_t count = 0;
 
         void grow() {
-            const size_t next_cap = slots.empty() ? 64 : slots.size() * 2;
+            const size_t next_cap = slots.empty() ? 16 : slots.size() * 2;
             vector<Slot> next(next_cap, Slot{0, 0});
             const size_t mask = next_cap - 1;
             for (const auto& s : slots) {
                 if (s.h2_depth == 0) continue;
-                size_t idx = (s.h1 >> 9) & mask;
+                size_t idx = (s.h1 >> SHARD_SHIFT) & mask;
                 while (next[idx].h2_depth != 0) idx = (idx + 1) & mask;
                 next[idx] = s;
             }
@@ -39,7 +73,6 @@ class FlatDepthTable {
     };
 
     array<Shard, NUM_SHARDS> shards;
-    atomic<uint64_t> entries{0};
 
     static uint64_t encode_depth(int depth) {
         if (depth < 0) return 1;
@@ -52,19 +85,18 @@ public:
         auto& shard = shards[h.h1 & SHARD_MASK];
         const uint64_t h2_key = h.h2 & HASH2_MASK;
         const uint64_t enc = encode_depth(depth);
-        lock_guard guard(shard.lock);
+        SpinGuard guard(shard.lock);
         if (shard.count * 10 >= shard.slots.size() * 7) {
             shard.grow();
         }
         const size_t mask = shard.slots.size() - 1;
-        size_t idx = (h.h1 >> 9) & mask;
+        size_t idx = (h.h1 >> SHARD_SHIFT) & mask;
         while (true) {
             auto& slot = shard.slots[idx];
             if (slot.h2_depth == 0) {
                 slot.h1 = h.h1;
                 slot.h2_depth = h2_key | enc;
                 ++shard.count;
-                entries.fetch_add(1, memory_order_relaxed);
                 return true;
             }
             if (slot.h1 == h.h1 && (slot.h2_depth & HASH2_MASK) == h2_key) {
@@ -81,10 +113,10 @@ public:
         auto& shard = shards[h.h1 & SHARD_MASK];
         const uint64_t h2_key = h.h2 & HASH2_MASK;
         const uint64_t enc = encode_depth(depth);
-        lock_guard guard(shard.lock);
+        SpinGuard guard(shard.lock);
         if (shard.slots.empty()) return false;
         const size_t mask = shard.slots.size() - 1;
-        size_t idx = (h.h1 >> 9) & mask;
+        size_t idx = (h.h1 >> SHARD_SHIFT) & mask;
         while (true) {
             const auto& slot = shard.slots[idx];
             if (slot.h2_depth == 0) return false;
@@ -95,8 +127,13 @@ public:
         }
     }
 
-    uint64_t size() const {
-        return entries.load(memory_order_relaxed);
+    uint64_t size() {
+        uint64_t total = 0;
+        for (auto& shard : shards) {
+            SpinGuard guard(shard.lock);
+            total += shard.count;
+        }
+        return total;
     }
 };
 
@@ -630,6 +667,7 @@ inline int fast_prove_optimal(const State& initial_state, int cores, const Searc
                     FastState state, child;
                     FastAction actions[256];
                     FastAction committed[4];
+                    ParentCache pc;
 
                     for (size_t idx = start_i; idx < end_i; ++idx) {
                         if (abort_status.load(memory_order_relaxed) >= 0 ||
@@ -642,18 +680,25 @@ inline int fast_prove_optimal(const State& initial_state, int cores, const Searc
                         const auto& node = frontier[idx];
                         fast_unpack(node.board, live, state);
 
-                        // Skip stale entries if a strictly shorter path to this board was found earlier.
-                        if (!seen.is_current(fast_canonical_hash(state), g_cur)) continue;
+                        // Compute per-column hashes once for parent; skip stale entries immediately.
+                        const Hash128 parent_hash = fast_prepare_parent_hash(state, pc);
+                        if (!seen.is_current(parent_hash, g_cur)) continue;
 
                         if (static_cast<uint32_t>(g_cur) > work.max_depth) {
                             work.max_depth = static_cast<uint32_t>(g_cur);
                         }
 
+                        // Cache per-column lower bounds & suit_mask once for all children.
+                        fast_prepare_parent_lb(state, pc);
+
                         ++work.expanded;
-                        const int n_moves = fast_generate_moves(state, actions);
+                        const int n_moves = fast_generate_moves(state, actions, pc.suit_mask);
                         for (int m = 0; m < n_moves; ++m) {
                             ++work.generated;
-                            const int n_comm = fast_apply_move_optimal(state, actions[m], child, committed);
+                            uint16_t csuit[3] = {pc.suit_mask[0], pc.suit_mask[1], pc.suit_mask[2]};
+                            uint8_t dirty_cols = 0;
+                            const int n_comm = fast_apply_move_optimal_inc(
+                                state, actions[m], child, committed, csuit, dirty_cols, pc.lowest, pc.limit);
                             const int child_g = g_cur + 1 + n_comm;
 
                             if (fast_is_goal(child)) {
@@ -685,11 +730,16 @@ inline int fast_prove_optimal(const State& initial_state, int cores, const Searc
                             const size_t bound = best_length.load(memory_order_relaxed);
                             const int f_cap = static_cast<int>(min<size_t>(bound, static_cast<size_t>(max_f)));
                             if (child_g + 1 >= f_cap) continue;
-                            const int h = fast_lower_bound(child, f_cap - child_g);
-                            const int next_f = child_g + h;
-                            if (next_f >= f_cap) continue;
 
-                            if (!seen.admit(fast_canonical_hash(child), child_g)) {
+                            // Stage A: O(1) incremental base lower bound (only dirty columns).
+                            ChildLBState clb;
+                            const int h_base = fast_base_lower_bound_inc(child, pc, dirty_cols, clb);
+                            if (child_g + h_base >= f_cap) continue;
+
+                            // Duplicate-first: reject ~70% duplicate children before expensive
+                            // dead-end relaxation, ring packing, or static +1 fallback.
+                            const Hash128 chash = fast_canonical_hash_inc(child, pc, dirty_cols);
+                            if (!seen.admit(chash, child_g)) {
                                 ++work.hits;
                                 continue;
                             }
@@ -697,6 +747,11 @@ inline int fast_prove_optimal(const State& initial_state, int cores, const Searc
                                 ++work.pruned;
                                 continue;
                             }
+
+                            // Stage B: cached exact ring packing + static +1 fallback (only on admitted states).
+                            const int h = fast_finish_lower_bound_inc(child, clb, csuit);
+                            const int next_f = child_g + h;
+                            if (next_f >= f_cap) continue;
 
                             uint64_t tid = (static_cast<uint64_t>(my_traces.size()) << trace_worker_bits) | owner;
                             my_traces.push_back({node.trace, {actions[m].from, actions[m].to, actions[m].count}});
