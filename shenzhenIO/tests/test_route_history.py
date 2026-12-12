@@ -57,27 +57,27 @@ class RouteHistoryTest(unittest.TestCase):
             with closing(History(database)) as history:
                 history.record(dict(run_id="r1", deal=1, time="2026-12-05T00:00:00", outcome="won", opening_board=raw,
                                     opening_solution=path, opening_solution_search="unfinished",
-                                    search_metrics={"refinement_ms": 500}))
+                                    search_metrics={"refinement_ms": 500},
+                                    solver_backend="cuda_hybrid", solver_memory_preset="perf"))
             def values():
                 data = snapshot(database)
-                return [tuple(r[field] for field in ("stored_steps", "search_state", "optimal_steps"))
-                        for r in (data["rows"][0], data["route_boards"][0])]
-            self.assertEqual(values(), [(1, 2, None)] * 2)
+                return tuple(data["rows"][0][field] for field in ("stored_steps", "search_state", "optimal_steps"))
+            self.assertEqual(values(), (1, 2, None))
             with closing(RouteHistory(database)) as history:
                 history.remember_boards([{"case_id": case_id, "board": board, "sources": []}])
                 save_search(history, case_id, "bench", 60, 0,
                             dict(first_status=0, best_steps=1, termination="exhausted", path=path))
-            self.assertEqual(values(), [(1, 4, 1)] * 2)
+            self.assertEqual(values(), (1, 2, None))
 
-    def test_dashboard_reports_replay_without_replacing_gameplay_times(self):
+    def test_dashboard_uses_active_deals_instead_of_archived_replay(self):
         board = "8 1\nzh zh zh zh -- -- -- --\nfree -- USED USED\n"
         case_id = sha256(board.encode()).hexdigest()
         with TemporaryDirectory() as temp:
             database = Path(temp) / "stats.sqlite3"
             with closing(History(database)) as history:
                 history.record(dict(run_id="r1", deal=1, time="2026-12-07T00:00:00", outcome="won",
-                                    opening_board=board, opening_ms=42))
-            self.assertIsNone(snapshot(database)["production_replay"])
+                                    opening_board=board, opening_ms=42,
+                                    solver_backend="cuda_hybrid", solver_memory_preset="perf"))
             with closing(RouteHistory(database)) as history:
                 history.remember_boards([{"case_id": case_id, "board": board, "sources": []}])
                 path = ["collect zh -> free0"]
@@ -87,10 +87,9 @@ class RouteHistoryTest(unittest.TestCase):
                                   first_solution_ms=5, refinement_ms=500, saved_moves=3))
             data = snapshot(database)
             self.assertEqual(data["rows"][0]["first_search_ms"], 42)
-            replay = data["production_replay"]
-            self.assertEqual((replay["processed"], replay["total"], replay["solved"], replay["proved"],
-                              replay["matched_optimum"], replay["first_median_ms"], replay["saved_moves"]),
-                             (1, 2, 1, 0, 1, 5, 3))
+            self.assertIsNone(data["rows"][0]["optimal_steps"])
+            self.assertNotIn("production_replay", data)
+            self.assertNotIn("route_boards", data)
 
 
 if __name__ == "__main__":

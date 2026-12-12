@@ -6,11 +6,10 @@ from datetime import datetime
 from hashlib import sha256
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
-from math import ceil
 from pathlib import Path
 import socket
 import sqlite3
-from statistics import median
+import sys
 from urllib.parse import urlsplit
 
 from storage.route_history import normalize_opening_board
@@ -22,113 +21,36 @@ HOST = "127.0.0.1"
 DEFAULT_PORT = 8765
 LIVE_PORT = 8766
 DASHBOARD_ID_HEADER = "X-Shenzhen-Dashboard"
+DASHBOARD_BACKEND = "cuda_hybrid"
+DASHBOARD_MEMORY_PRESET = "perf"
 FIELDS = (
     "run_id", "deal", "ended_at", "outcome", "no_solution_reason", "opening_ms",
     "first_solution_ms", "elapsed_ms", "wall_ms", "refinement_ms", "saved_moves", "peak_memory_bytes",
     "first_peak_memory_bytes", "refinement_peak_memory_bytes", "refinement_max_depth",
     "refinement_solutions", "refinement_hash_entries", "selected_steps", "retries",
     "opening_board", "opening_solution_json", "opening_solution_search", "opening_optimal_found",
+    "solver_backend", "solver_memory_preset", "used_gpu",
 )
 
 
-def route_corpus(db):
-    tables = {row[0] for row in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
-    if not {"route_boards", "route_results"} <= tables:
-        return {}
-    rows = db.execute("""
-        SELECT b.case_id, b.sources_json, MIN(r.steps) AS stored_steps,
-               MIN(CASE WHEN r.status='optimal' THEN r.steps END) AS optimal_steps,
-               MAX(CASE
-                   WHEN r.status='optimal' THEN 4 WHEN r.status='no_solution' THEN 3
-                   WHEN r.status='partial' AND COALESCE(json_extract(r.metrics_json, '$.termination'), '') != 'not_started' THEN 2
-                   WHEN r.status='inconclusive' THEN 1 ELSE 0 END) AS search_state
-        FROM route_boards b LEFT JOIN route_results r USING(case_id) GROUP BY b.case_id
-    """)
-    corpus = {}
-    for row in rows:
-        sources = json.loads(row["sources_json"])
-        source = next((item for item in sources if item.get("active_history")), sources[0] if sources else {})
-        case = {field: row[field] for field in ("case_id", "stored_steps", "optimal_steps", "search_state")}
-        case["source"] = f"{source['run_id']} / {source['deal']}" if source else "—"
-        corpus[case["case_id"]] = case
-    return corpus
-
-
-def merge_deal_routes(rows, corpus):
+def opening_routes(rows):
     for row in rows:
         board = row.pop("opening_board")
         path = row.pop("opening_solution_json")
         search = row.pop("opening_solution_search")
-        row["case_id"] = None
+        case_id = None
         if board:
             try:
-                normalized = normalize_opening_board(board)
-                row["case_id"] = sha256(normalized.encode()).hexdigest()
+                case_id = sha256(normalize_opening_board(board).encode()).hexdigest()
             except ValueError:
                 pass
-        case_id = row["case_id"]
-        row.update(stored_steps=None, optimal_steps=None, search_state=2 if row["refinement_ms"] is not None else 0)
-        if case_id is None:
-            continue
-        case = corpus.setdefault(case_id, {"case_id": case_id, "stored_steps": None, "optimal_steps": None,
-                                          "search_state": 0, "source": f"{row['run_id']} / {row['deal']}"})
-        if path is not None:
-            state = 2 if search == "unfinished" else 0
-            steps = len(json.loads(path))
-            if case["stored_steps"] is None or steps < case["stored_steps"]:
-                case["stored_steps"] = steps
-            if search == "exhausted":
-                state = 4
-                if case["optimal_steps"] is None or steps < case["optimal_steps"]:
-                    case["optimal_steps"] = steps
-            case["search_state"] = max(case["search_state"], state)
-    for row in rows:
-        if (case := corpus.get(row.pop("case_id"))) is not None:
-            row.update(stored_steps=case["stored_steps"], optimal_steps=case["optimal_steps"],
-                       search_state=max(row["search_state"], case["search_state"]))
-
-
-def latest_production_replay(db, corpus):
-    batch = db.execute("""
-        SELECT solver_id, budget_ms, memory_mib, json_extract(metrics_json, '$.batch_id') AS batch_id,
-               json_extract(metrics_json, '$.batch_total') AS batch_total
-        FROM route_results
-        WHERE json_extract(metrics_json, '$.source')='production_replay'
-        ORDER BY recorded_at DESC LIMIT 1
-    """).fetchone()
-    if batch is None:
-        return None
-    rows = db.execute("""
-        SELECT case_id, status, steps, metrics_json FROM route_results
-        WHERE solver_id=? AND budget_ms=? AND memory_mib=?
-          AND json_extract(metrics_json, '$.batch_id')=?
-    """, (batch["solver_id"], batch["budget_ms"], batch["memory_mib"], batch["batch_id"])).fetchall()
-    metrics = [json.loads(row["metrics_json"]) for row in rows]
-    first = sorted(item["first_solution_ms"] for item in metrics if item.get("first_solution_ms") is not None)
-    optimal_elapsed = sorted(
-        item["elapsed_ms"]
-        for row, item in zip(rows, metrics)
-        if row["status"] == "optimal" and item.get("elapsed_ms") is not None
-    )
-    saved_items = [item["saved_moves"] for item in metrics if item.get("saved_moves") is not None]
-    return {
-        "batch_id": batch["batch_id"], "solver_id": batch["solver_id"], "total": batch["batch_total"],
-        "budget_ms": batch["budget_ms"],
-        "processed": len(rows), "solved": sum(row["steps"] is not None for row in rows),
-        "proved": sum(row["status"] == "optimal" for row in rows),
-        "no_solution": sum(row["status"] == "no_solution" for row in rows),
-        "inconclusive": sum(row["status"] == "inconclusive" for row in rows),
-        "matched_optimum": sum(row["steps"] is not None and row["steps"] == corpus[row["case_id"]]["optimal_steps"]
-                               for row in rows),
-        "first_median_ms": median(first) if first else None,
-        "first_p95_ms": first[ceil(0.95 * len(first)) - 1] if first else None,
-        "optimal_median_ms": median(optimal_elapsed) if optimal_elapsed else None,
-        "optimal_p95_ms": optimal_elapsed[ceil(0.95 * len(optimal_elapsed)) - 1] if optimal_elapsed else None,
-        "refined": sum(item.get("refinement_ms") is not None for item in metrics),
-        "improved": sum(v > 0 for v in saved_items),
-        "saved_samples": len(saved_items),
-        "saved_moves": sum(item.get("saved_moves") or 0 for item in metrics),
-    }
+        steps = len(json.loads(path)) if path is not None else None
+        proved = steps is not None and (row["opening_optimal_found"] == 1 or
+                                         (row["opening_optimal_found"] is None and search == "exhausted"))
+        state = 4 if proved else 2 if search == "unfinished" or row["refinement_ms"] is not None else 0
+        if row["outcome"] == "no_solution" and row["no_solution_reason"] in (None, "exhausted") and steps is None:
+            state = 3
+        row.update(case_id=case_id, stored_steps=steps, optimal_steps=steps if proved else None, search_state=state)
 
 
 def snapshot(database):
@@ -139,16 +61,28 @@ def snapshot(database):
         if not available:
             raise ValueError("数据库里没有 deals 表。")
         columns = ", ".join(field if field in available else f"NULL AS {field}" for field in FIELDS)
+        total_deals = db.execute("SELECT COUNT(*) FROM deals").fetchone()[0]
         rows = [dict(row) for row in db.execute(f"""
             SELECT *, CASE WHEN {MEASURED} THEN opening_ms END AS first_search_ms
-            FROM (SELECT {columns} FROM deals) ORDER BY ended_at DESC, deal DESC
-        """)]
-        corpus = route_corpus(db)
-        has_route_results = bool(corpus)
-        merge_deal_routes(rows, corpus)
-        replay = latest_production_replay(db, corpus) if has_route_results else None
-    return {"rows": rows, "route_boards": list(corpus.values()), "edges": EDGES_MS, "buckets": BUCKET_LABELS,
-            "production_replay": replay, "generated_at": datetime.now().astimezone().isoformat(timespec="seconds")}
+            FROM (SELECT {columns} FROM deals)
+            WHERE solver_backend = ? AND solver_memory_preset = ?
+            ORDER BY ended_at DESC, deal DESC
+        """, (DASHBOARD_BACKEND, DASHBOARD_MEMORY_PRESET))]
+        opening_routes(rows)
+    return {
+        "rows": rows,
+        "edges": EDGES_MS,
+        "buckets": BUCKET_LABELS,
+        "scope": {
+            "solver_backend": DASHBOARD_BACKEND,
+            "solver_memory_preset": DASHBOARD_MEMORY_PRESET,
+            "label": "CUDA 混合 + 高性能版",
+            "total_deals": total_deals,
+            "included_deals": len(rows),
+            "excluded_deals": total_deals - len(rows),
+        },
+        "generated_at": datetime.now().astimezone().isoformat(timespec="seconds"),
+    }
 
 
 def render(database):
@@ -175,6 +109,10 @@ def make_server(database, port=DEFAULT_PORT):
     key = database_key(database)
 
     class DashboardRequest(BaseHTTPRequestHandler):
+        def log_message(self, format, *args):
+            if sys.stderr is not None:
+                super().log_message(format, *args)
+
         def do_GET(self):
             path = urlsplit(self.path).path
             if path == "/health":

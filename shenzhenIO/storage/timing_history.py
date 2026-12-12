@@ -10,7 +10,7 @@ from statistics import median
 
 from .data_paths import HISTORY_PATH
 
-EDGES_MS = (0.2, 0.3, 0.4, 0.5, 0.75, 1, 2, 5, 10, 20, 50, 250)
+EDGES_MS = (0.10, 0.15, 0.20, 0.25, 0.35, 0.50, 0.75, 1, 2, 5, 10, 20, 50)
 BUCKET_LABELS = (
     f"<{EDGES_MS[0]:g}",
     *(f"{low:g}–{high:g}" for low, high in zip(EDGES_MS, EDGES_MS[1:])),
@@ -19,6 +19,11 @@ BUCKET_LABELS = (
 OUTCOMES = ("won", "no_solution", "timeout", "error", "interrupted")
 MEASURED = "opening_ms IS NOT NULL AND outcome = 'won'"
 METRIC_COLUMNS = ("hash_entries", "peak_memory_bytes", "memory_budget_bytes", "max_depth", "workers")
+SOLVER_COLUMNS = (
+    ("solver_backend", "TEXT CHECK (solver_backend IN ('cpu', 'cuda_hybrid'))"),
+    ("solver_memory_preset", "TEXT CHECK (solver_memory_preset IN ('perf', 'low_memory'))"),
+    ("used_gpu", "INTEGER CHECK (used_gpu IN (0, 1))"),
+)
 PLAN_METRIC_COLUMNS = (
     ("first_solution_ms", "REAL"), ("refinement_ms", "REAL"), ("saved_moves", "INTEGER"),
     ("first_peak_memory_bytes", "INTEGER"), ("refinement_peak_memory_bytes", "INTEGER"),
@@ -102,13 +107,15 @@ class History:
                 END;
             """)
             with self.db:
+                self.db.execute("BEGIN IMMEDIATE")
                 columns = {column[1] for column in self.db.execute("PRAGMA table_info(deals)")}
                 for name, sql_type in (("no_solution_reason", "TEXT"), ("selected_steps", "INTEGER"),
                                        ("wall_ms", "REAL"),
                                        ("opening_board", "TEXT"),
                                        ("opening_solution_json", "TEXT"), ("opening_solution_search", "TEXT"),
                                        ("opening_optimal_found", "INTEGER"),
-                                       *((column, "INTEGER") for column in METRIC_COLUMNS), *PLAN_METRIC_COLUMNS):
+                                       *((column, "INTEGER") for column in METRIC_COLUMNS),
+                                       *PLAN_METRIC_COLUMNS, *SOLVER_COLUMNS):
                     if name not in columns:
                         self.db.execute(f"ALTER TABLE deals ADD COLUMN {name} {sql_type}")
                 if "opening_optimal_found" not in columns:
@@ -157,8 +164,9 @@ class History:
                  max_depth, workers, first_solution_ms, refinement_ms, saved_moves, first_peak_memory_bytes,
                  refinement_peak_memory_bytes, refinement_max_depth, refinement_solutions,
                  refinement_hash_entries, refinement_cap_ms, selected_steps, opening_board,
-                 opening_solution_json, opening_solution_search, opening_optimal_found)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                 opening_solution_json, opening_solution_search, opening_optimal_found,
+                 solver_backend, solver_memory_preset, used_gpu)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         """, (entry["run_id"], entry["deal"], entry["time"], outcome,
               milliseconds(entry.get("opening_ms")), milliseconds(entry.get("elapsed_ms")),
               milliseconds(entry.get("wall_ms")),
@@ -166,7 +174,7 @@ class History:
               *(milliseconds(metrics.get(column)) if kind == "REAL" else metrics.get(column)
                 for column, kind in PLAN_METRIC_COLUMNS), entry.get("selected_steps"), entry.get("opening_board"),
               json.dumps(path, separators=(",", ":")) if path is not None else None,
-              search, optimal_found))
+              search, optimal_found, *(entry.get(column) for column, _ in SOLVER_COLUMNS)))
 
     def record(self, entry):
         with self.db:

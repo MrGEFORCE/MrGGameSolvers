@@ -83,7 +83,7 @@ typedef struct ShenzhenSearchTrace {
 SHENZHEN_API int SHENZHEN_CALL shenzhen_solve(
     const char* board, uint32_t timeout_ms, ShenzhenCancel cancel,
     void* context, ShenzhenResult* result);
-/* Metrics describe this search. Memory is peak committed memory of the solver process.
+/* Metrics describe this search. Memory is the sampled per-solve host commit peak.
  * The caller owns the optional metrics structure. */
 SHENZHEN_API int SHENZHEN_CALL shenzhen_solve_with_metrics(
     const char* board, uint32_t timeout_ms, ShenzhenCancel cancel,
@@ -96,7 +96,7 @@ SHENZHEN_API int SHENZHEN_CALL shenzhen_solve_with_plan_metrics(
     const char* board, uint32_t timeout_ms, ShenzhenCancel cancel,
     void* context, ShenzhenResult* result, ShenzhenMetrics* metrics,
     ShenzhenPlanMetrics* plan_metrics);
-/* Memory readings are process high-water marks at the end of each phase.
+/* Host memory peaks are sampled independently within each phase.
  * refinement_solutions counts complete paths that improved the best known
  * route. Details are optional and refinement fields apply only if it ran. */
 SHENZHEN_API int SHENZHEN_CALL shenzhen_solve_with_search_details(
@@ -116,6 +116,58 @@ SHENZHEN_API int SHENZHEN_CALL shenzhen_solve_with_trace(
     void* context, ShenzhenResult* result, ShenzhenMetrics* metrics,
     ShenzhenPlanMetrics* plan_metrics, ShenzhenSearchDetails* details,
     uint64_t* refinement_hash_entries, ShenzhenSearchTrace* trace);
+enum ShenzhenBackend {
+    SHENZHEN_BACKEND_CPU = 0,
+    SHENZHEN_BACKEND_CUDA_HYBRID = 1
+};
+
+enum ShenzhenMemoryPreset {
+    SHENZHEN_MEM_PERF = 0,
+    SHENZHEN_MEM_LOW = 1
+};
+
+typedef struct ShenzhenSolveOptions {
+    uint32_t struct_size;       /* Set to sizeof(ShenzhenSolveOptions). */
+    uint32_t backend;
+    uint32_t memory_preset;
+    uint32_t handoff_frontier;  /* Zero selects the production threshold. */
+    uint32_t handoff_expanded;  /* Zero selects the production threshold. */
+    uint32_t refinement_cap_ms; /* Zero = 2000 ms. UINT32_MAX uses only the overall deadline. */
+} ShenzhenSolveOptions;
+
+typedef struct ShenzhenCudaInfo {
+    uint32_t available;
+    uint32_t compute_major;
+    uint32_t compute_minor;
+    uint64_t total_vram_bytes;
+    uint64_t free_vram_bytes;
+    char device_name[128];
+    char reason[128];
+} ShenzhenCudaInfo;
+
+typedef struct ShenzhenHybridStats {
+    uint32_t used_gpu;          /* An actual CPU-to-GPU handoff. */
+    uint32_t gpu_fallback;      /* A GPU attempt failed and CPU handled the remaining proof. */
+    double cpu_pre_handoff_ms;
+    double handoff_transfer_ms;
+    double gpu_search_ms;
+    uint64_t gpu_hash_entries;
+    uint64_t gpu_vram_bytes;
+    double gpu_max_kernel_ms;   /* Longest on-device interval of a measured kernel. */
+} ShenzhenHybridStats;
+
+SHENZHEN_API int SHENZHEN_CALL shenzhen_cuda_probe(ShenzhenCudaInfo* info);
+SHENZHEN_API int SHENZHEN_CALL shenzhen_cuda_warmup(void);
+SHENZHEN_API void SHENZHEN_CALL shenzhen_cuda_shutdown(void);
+
+SHENZHEN_API int SHENZHEN_CALL shenzhen_solve_with_options(
+    const char* board, uint32_t timeout_ms, ShenzhenCancel cancel,
+    void* context, const ShenzhenSolveOptions* options,
+    ShenzhenResult* result, ShenzhenMetrics* metrics,
+    ShenzhenPlanMetrics* plan_metrics, ShenzhenSearchDetails* details,
+    uint64_t* refinement_hash_entries, ShenzhenSearchTrace* trace,
+    ShenzhenHybridStats* hybrid_stats);
+
 /* Hard cap for the short-route phase, before applying the overall deadline. */
 SHENZHEN_API uint32_t SHENZHEN_CALL shenzhen_refinement_cap_ms(void);
 SHENZHEN_API void SHENZHEN_CALL shenzhen_free(char* text);

@@ -135,19 +135,27 @@ def log_search(result, trace, journal, publish, *, wall_ms=None):
     trace.elapsed_ms += result.elapsed_ms
     trace.search_metrics = asdict(result.metrics)
     trace.no_solution_reason = NO_SOLUTION_REASONS.get(result.status)
+    solver_fields = result.solver_metadata()
+    if trace.solver_backend is None:
+        trace.solver_backend = solver_fields["solver_backend"]
+        trace.solver_memory_preset = solver_fields["solver_memory_preset"]
+    trace.used_gpu = bool(trace.used_gpu or result.hybrid.used_gpu)
     if trace.opening_ms is None and result.status == Status.SOLVED:
         first = result.metrics.first_solution_ms
         trace.opening_ms = result.elapsed_ms if first is None else first
         publish("time", trace.opening_ms)
     if journal:
+        backend_details = asdict(result.hybrid) | solver_fields
         journal.event("solve_result", deal=trace.number, status=result.status.name,
                       elapsed_ms=result.elapsed_ms, wall_ms=wall_ms, total_ms=trace.elapsed_ms,
                       no_solution_reason=trace.no_solution_reason,
                       search_metrics=trace.search_metrics,
+                      **backend_details,
                       solutions=[asdict(item) for item in result.solutions],
                       exhausted_phase=int(result.exhausted_phase))
     publish("metrics", trace.search_metrics)
     publish("solutions", (result.solutions, result.exhausted_phase))
+    publish("solve_flow", result)
 
 
 def play_deal(game, board, solver, stop, publish, *, trace=None, journal=None, confirm_stable_ms=0):
@@ -177,6 +185,7 @@ def play_deal(game, board, solver, stop, publish, *, trace=None, journal=None, c
                 return "no_solution", trace.elapsed_ms, board
             trace.stage = "solving"
             publish("phase", "正在求解")
+            publish("solve_begin", (session_solver_metadata(solver), bool(performed_lines)))
             if journal:
                 journal.event("solve_begin", deal=trace.number, budget_ms=remaining)
             search_started = time.monotonic()
@@ -328,10 +337,16 @@ def play_deal(game, board, solver, stop, publish, *, trace=None, journal=None, c
             publish("board", board)
 
 
+def session_solver_metadata(solver):
+    describe = getattr(type(solver), "solver_metadata", None)
+    return describe(solver) if describe is not None else {}
+
+
 def preview_deal(solver, stop, publish, journal):
     publish("log", str(journal.path))
-    journal.event("session_start", mode="preview")
-    trace = DealTrace(1)
+    solver_fields = session_solver_metadata(solver)
+    journal.event("session_start", mode="preview", **solver_fields)
+    trace = DealTrace(1, used_gpu=False, **solver_fields)
     try:
         if not game_io.utils.templates:
             game_io.utils.load_templates()
@@ -345,6 +360,7 @@ def preview_deal(solver, stop, publish, journal):
             publish("preview_board", board)
             trace.stage = "solving"
             publish("phase", "正在判断是否有解")
+            publish("solve_begin", (session_solver_metadata(solver), False))
             journal.event("solve_begin", deal=trace.number, budget_ms=SEARCH_BUDGET_MS)
             result = solver.solve(board.solver_input(), SEARCH_BUDGET_MS, stop)
             game_io.check_stop(stop)
@@ -435,8 +451,9 @@ def connect_game(stop, journal, publish, *, min_release_gap_ms=game_io.ReplayTim
 def run_session(solver, count, stop, publish, journal=None, resume=None, *, replay_timing=game_io.ReplayTiming()):
     journal = journal if journal is not None else RunLog()
     publish("log", str(journal.path))
+    solver_fields = session_solver_metadata(solver)
     journal.event("session_start", mode="endless" if count is None else "fixed", count=count,
-                  replay_timing=asdict(replay_timing))
+                  replay_timing=asdict(replay_timing), **solver_fields)
     if not game_io.utils.templates:
         game_io.utils.load_templates()
     reference = cv2.imread(str(game_io.const.REFERENCE_IMAGE))
@@ -452,7 +469,7 @@ def run_session(solver, count, stop, publish, journal=None, resume=None, *, repl
             board = None
             while count is None or number <= count:
                 game_io.check_stop(stop)
-                trace = DealTrace(number)
+                trace = DealTrace(number, used_gpu=False, **solver_fields)
                 journal.event("deal_begin", deal=number)
                 stack = None
                 play_started = None
@@ -505,6 +522,9 @@ def run_session(solver, count, stop, publish, journal=None, resume=None, *, repl
                               opening_solution=trace.opening_solution,
                               opening_solution_search=trace.opening_solution_search,
                               opening_optimal_found=trace.opening_optimal_found,
+                              solver_backend=trace.solver_backend,
+                              solver_memory_preset=trace.solver_memory_preset,
+                              used_gpu=None if trace.used_gpu is None else int(trace.used_gpu),
                               selected_steps=trace.selected_steps,
                               no_solution_reason=trace.no_solution_reason,
                               search_metrics=trace.search_metrics,

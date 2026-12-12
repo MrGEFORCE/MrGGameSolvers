@@ -13,7 +13,7 @@ import numpy as np
 from cv import autoplay as a
 from gui_app import play_session as session
 from storage.run_log import RunLog
-from cppSolver.solver_dll import ExhaustedPhase, FoundSolution, Result, SearchMetrics, Status, WatchedSolver
+from cppSolver.solver_dll import ExhaustedPhase, FoundSolution, HybridStats, Result, SearchMetrics, Status, WatchedSolver
 
 
 class ImmediateEvent(Event):
@@ -139,7 +139,8 @@ class OvernightTest(unittest.TestCase):
                                 first_solution_ms=12, refinement_ms=43, saved_moves=29)
         solutions = (FoundSolution(30, 100, 2**20, 12), FoundSolution(1, 150, 2**21, 40))
         solver.solve.return_value = Result(Status.SOLVED, "FOUND 1\ncollect zh -> free0\n", 55, metrics,
-                                           solutions, ExhaustedPhase.REFINEMENT)
+                                           solutions, ExhaustedPhase.REFINEMENT,
+                                           HybridStats(used_gpu=True, gpu_fallback=True, gpu_max_kernel_ms=56.2))
         publish = Mock()
         with (
             TemporaryDirectory() as temp,
@@ -155,6 +156,9 @@ class OvernightTest(unittest.TestCase):
         self.assertEqual(solve_event["search_metrics"]["saved_moves"], 29)
         self.assertEqual([item["steps"] for item in solve_event["solutions"]], [30, 1])
         self.assertEqual(solve_event["exhausted_phase"], ExhaustedPhase.REFINEMENT)
+        self.assertEqual(solve_event["used_gpu"], 1)
+        self.assertTrue(solve_event["gpu_fallback"])
+        self.assertEqual(solve_event["gpu_max_kernel_ms"], 56.2)
         publish.assert_any_call("time", 12)
         publish.assert_any_call("metrics", solve_event["search_metrics"])
         publish.assert_any_call("solutions", (solutions, ExhaustedPhase.REFINEMENT))

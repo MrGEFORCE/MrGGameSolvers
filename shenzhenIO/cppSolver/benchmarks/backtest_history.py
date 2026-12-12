@@ -11,7 +11,8 @@ import sqlite3
 import subprocess
 import time
 
-from cppSolver.solver_dll import DEFAULT_BENCHMARK, DEFAULT_DLL, Status, WatchedSolver
+from cppSolver.solver_dll import Backend, DEFAULT_BENCHMARK, DEFAULT_DLL, MemoryPreset, Status, WatchedSolver
+from cppSolver.benchmarks.replay_validation import verify_route
 from storage.data_paths import DATA_ROOT, evidence_log_roots
 from storage.route_history import normalize_opening_board
 
@@ -99,24 +100,30 @@ def inventory(root, *, database=None, include_logs=True):
 
 
 def replay(args):
-    summary, cases = inventory(args.root.resolve())
+    summary, cases = inventory(args.root.resolve(), include_logs=not args.active_only)
     print(json.dumps(summary, ensure_ascii=False), flush=True)
     if args.inventory_only:
         return
     args.output.mkdir(parents=True, exist_ok=True)
     (args.output / "inventory.json").write_text(json.dumps(summary, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-    solver = WatchedSolver(args.dll.resolve())
-    dll_digest = sha256(solver.path.read_bytes()).hexdigest()
+    dll_digest = sha256(args.dll.read_bytes()).hexdigest()
+    backend = Backend[args.backend.upper()]
+    memory = MemoryPreset[args.memory_preset.upper()]
     counts = Counter()
     start = time.perf_counter()
-    with (args.output / "replay.jsonl").open("x", encoding="utf-8") as file:
+    worker = WatchedSolver(args.dll, backend=backend, memory_preset=memory, low_priority=False)
+    with (args.output / "replay.jsonl").open("x", encoding="utf-8") as file, closing(worker) as solver:
+        solver.start()
+        setup_ms = solver.wait_cuda_warmup() if backend == Backend.CUDA_HYBRID else 0
         for index, case in enumerate(cases, 1):
             case_start = time.perf_counter()
             try:
-                result = solver.solve(case["board"])
+                result = solver.solve(case["board"], args.timeout_ms, refinement_cap_ms=args.refinement_cap_ms)
                 case.update(status=result.status.name, elapsed_ms=result.elapsed_ms, metrics=asdict(result.metrics),
                             exhausted_phase=result.exhausted_phase.name, solutions=[asdict(s) for s in result.solutions],
-                            result=result.text)
+                            result=result.text, hybrid=asdict(result.hybrid), **result.solver_metadata())
+                if result.status == Status.SOLVED:
+                    case.update(steps=verify_route(result.text, case["board"]), path_verified=True)
             except (OSError, RuntimeError, ValueError) as error:
                 case.update(status="HARNESS_ERROR", error=str(error))
             case["wall_ms"] = (time.perf_counter() - case_start) * 1_000
@@ -125,7 +132,8 @@ def replay(args):
             if index % 25 == 0 or index == len(cases):
                 print(f"{index}/{len(cases)}, {time.perf_counter() - start:.1f}s, {dict(counts)}", flush=True)
     (args.output / "run.json").write_text(json.dumps({"wall_seconds": time.perf_counter() - start,
-        "status_counts": counts, "dll": str(solver.path), "dll_sha256": dll_digest}, indent=2) + "\n", encoding="utf-8")
+        "status_counts": counts, "dll": str(args.dll), "dll_sha256": dll_digest, "cuda_setup_ms": setup_ms},
+        indent=2) + "\n", encoding="utf-8")
 
 
 def select_cases(cases, prefixes):
@@ -192,6 +200,11 @@ def main():
     replay_command = commands.add_parser("replay")
     replay_command.add_argument("--root", type=Path, default=DATA_ROOT, help="Local data directory with the database and logs.")
     replay_command.add_argument("--dll", type=Path, default=DEFAULT_DLL)
+    replay_command.add_argument("--active-only", action="store_true")
+    replay_command.add_argument("--backend", choices=[item.storage_name for item in Backend], default="cpu")
+    replay_command.add_argument("--memory-preset", choices=[item.storage_name for item in MemoryPreset], default="perf")
+    replay_command.add_argument("--timeout-ms", type=int, default=20_000)
+    replay_command.add_argument("--refinement-cap-ms", type=int, default=0)
     output = replay_command.add_mutually_exclusive_group(required=True)
     output.add_argument("--inventory-only", action="store_true")
     output.add_argument("--output", type=Path)

@@ -32,6 +32,9 @@ class DealTrace:
     opening_solution: tuple[str, ...] | None = None
     opening_solution_search: str | None = None
     opening_optimal_found: bool | None = None
+    solver_backend: str | None = None
+    solver_memory_preset: str | None = None
+    used_gpu: bool | None = None
     elapsed_ms: float = 0.0
     wall_ms: float = 0.0
     plan: tuple = ()
@@ -100,6 +103,9 @@ class RunLog:
             "opening_ms": trace.opening_ms,
             "no_solution_reason": trace.no_solution_reason,
             "search_metrics": trace.search_metrics,
+            "solver_backend": trace.solver_backend,
+            "solver_memory_preset": trace.solver_memory_preset,
+            "used_gpu": None if trace.used_gpu is None else int(trace.used_gpu),
             "elapsed_ms": trace.elapsed_ms, "folder": name,
             "frame_time": getattr(game, "last_frame_at", None),
         }

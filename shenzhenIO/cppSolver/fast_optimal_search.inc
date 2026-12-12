@@ -18,7 +18,9 @@ public:
             if (flag.exchange(1, memory_order_acquire) == 0) return;
             while (flag.load(memory_order_relaxed) != 0) {
                 if (++spins < 64) {
-#if defined(__x86_64__) || defined(_M_X64) || defined(__i386__)
+#if defined(_MSC_VER) && (defined(_M_X64) || defined(_M_IX86))
+                    _mm_pause();
+#elif defined(__x86_64__) || defined(__i386__)
                     __builtin_ia32_pause();
 #endif
                 } else {
@@ -134,6 +136,24 @@ public:
             total += shard.count;
         }
         return total;
+    }
+
+    vector<HandoffHashEntry> handoff_entries() {
+        vector<HandoffHashEntry> entries;
+        entries.reserve(size());
+        for (const auto& shard : shards) {
+            for (const auto& slot : shard.slots) {
+                if (slot.h2_depth) entries.push_back({slot.h1, slot.h2_depth});
+            }
+        }
+        return entries;
+    }
+
+    void release() {
+        for (auto& shard : shards) {
+            vector<Slot>().swap(shard.slots);
+            shard.count = 0;
+        }
     }
 };
 
@@ -299,7 +319,7 @@ inline SearchResult fast_first_search(const State& initial_state, int cores, Clo
         result.status = SHENZHEN_SOLVED;
         result.hash_entries = 1;
         build_path(root_trace, traces, result.path);
-        if (first_solution) *first_solution = measure_solution(start, 1, result.path.size());
+        if (first_solution) *first_solution = measure_solution(start, 1, result.path.size(), control.phase_memory);
         return result;
     }
     if (fast_blocked_without_buffer(initial)) {
@@ -422,7 +442,7 @@ inline SearchResult fast_first_search(const State& initial_state, int cores, Clo
                                     if (finish(SHENZHEN_SOLVED)) {
                                         winning_trace = tid;
                                         if (first_solution) {
-                                            *first_solution = measure_solution(start, seen.size(), next_depth);
+                                            *first_solution = measure_solution(start, seen.size(), next_depth, control.phase_memory);
                                         }
                                     }
                                     break;
@@ -470,6 +490,7 @@ inline SearchResult fast_first_search(const State& initial_state, int cores, Clo
                     throw;
                 }
                 for (auto& t : wthreads) t.join();
+                control.sample_memory();
                 if (failure) rethrow_exception(failure);
 
                 result.workers = cores;
@@ -503,7 +524,7 @@ inline SearchResult fast_first_search(const State& initial_state, int cores, Clo
                     traces.front().push_back({tid, {committed[k].from, committed[k].to, committed[k].count}});
                     tid = next_tid;
                 }
-                if (first_solution) *first_solution = measure_solution(start, seen.size(), next_depth);
+                if (first_solution) *first_solution = measure_solution(start, seen.size(), next_depth, control.phase_memory);
                 result.status = SHENZHEN_SOLVED;
                 build_path(tid, traces, result.path);
                 solved_here = true;
@@ -528,6 +549,7 @@ inline SearchResult fast_first_search(const State& initial_state, int cores, Clo
         }
         if (solved_here) break;
     }
+    control.sample_memory();
     result.hash_entries = seen.size();
     return result;
 }
@@ -540,7 +562,12 @@ inline SearchResult fast_first_search(const State& initial_state, int cores, Clo
 //   - Every (f, g) layer is a flat array expanded in parallel with zero queue locks.
 inline int fast_prove_optimal(const State& initial_state, int cores, const SearchControl& control,
                               vector<Move>& best_path, ShenzhenSearchDetails& details,
-                              uint64_t* hash_entries, SolutionTrace* timeline, Counters* stats = nullptr) {
+                              uint64_t* hash_entries, SolutionTrace* timeline, Counters* stats = nullptr,
+                              const ShenzhenSolveOptions* options = nullptr, ShenzhenHybridStats* hybrid = nullptr) {
+    const auto proof_start = Clock::now();
+    constexpr uint32_t default_handoff_frontier = 24576;
+    constexpr uint32_t default_handoff_expanded = 160000;
+    const bool low = options && options->memory_preset == SHENZHEN_MEM_LOW;
     FastState initial = to_fast_state(initial_state);
     FastAction init_committed[4];
     const int init_commits = fast_reduce_optimal(initial, init_committed);
@@ -565,7 +592,7 @@ inline int fast_prove_optimal(const State& initial_state, int cores, const Searc
             ++details.refinement_solutions;
             if (timeline) {
                 timeline->solutions.push_back(measure_solution(
-                    timeline->start, timeline->first_hash_entries + 1, static_cast<size_t>(init_commits)));
+                    timeline->start, timeline->first_hash_entries + 1, static_cast<size_t>(init_commits), control.phase_memory));
             }
         }
         if (hash_entries) *hash_entries = 1;
@@ -602,12 +629,12 @@ inline int fast_prove_optimal(const State& initial_state, int cores, const Searc
 
     struct alignas(64) WorkerState {
         Counters work;
-        // Indexed by [n_b1_commits (0..3)][next_f]
-        array<vector<vector<FrontierNode>>, 4> out_by_dg;
+        // Indexed by [delta g (0 for deferred parents, 1..4 for children)][next f].
+        array<vector<vector<FrontierNode>>, 5> out_by_dg;
     };
     vector<WorkerState> worker_states(worker_slots);
     for (auto& ws : worker_states) {
-        for (int k = 0; k < 4; ++k) ws.out_by_dg[k].resize(max_f);
+        for (int k = low ? 0 : 1; k <= 4; ++k) ws.out_by_dg[k].resize(max_f);
     }
 
     seen.admit(fast_canonical_hash(initial), init_commits);
@@ -631,6 +658,13 @@ inline int fast_prove_optimal(const State& initial_state, int cores, const Searc
 
     int known_upper = max_f;
     int final_status = SHENZHEN_SOLVED;
+    bool handoff_attempted = !options || options->backend != SHENZHEN_BACKEND_CUDA_HYBRID;
+    bool transferred = false;
+    bool restart_cpu = false;
+    uint64_t transferred_hashes = 0;
+    uint64_t gpu_expanded = 0;
+    ShenzhenHybridStats local_hybrid{};
+    if (!hybrid) hybrid = &local_hybrid;
 
     try {
         for (int f_cur = init_f; f_cur < static_cast<int>(best_length.load(memory_order_relaxed)); ++f_cur) {
@@ -656,6 +690,112 @@ inline int fast_prove_optimal(const State& initial_state, int cores, const Searc
                 }
 
                 const size_t n_nodes = frontier.size();
+                if (!handoff_attempted && n_nodes >= min<uint32_t>(
+                        1024, options->handoff_frontier ? options->handoff_frontier : default_handoff_frontier) &&
+                    control.deadline - Clock::now() >= chrono::milliseconds(120)) {
+                    uint64_t expanded = 0;
+                    for (const auto& ws : worker_states) expanded += ws.work.expanded;
+                    const auto width = options->handoff_frontier ? options->handoff_frontier : default_handoff_frontier;
+                    const auto volume = options->handoff_expanded ? options->handoff_expanded : default_handoff_expanded;
+                    if (n_nodes >= width || (n_nodes >= 1024 && expanded >= volume)) {
+                        handoff_attempted = true;
+                        if (const auto prove = cuda_companion().prove) {
+                            auto hashes = seen.handoff_entries();
+                            vector<HandoffNode> nodes;
+                            vector<HandoffBucket> buckets;
+                            vector<uint64_t> prefix_ids;
+                            const auto upper = static_cast<int>(best_length.load(memory_order_relaxed));
+                            for (int f = f_cur; f < upper; ++f) {
+                                for (int g = f == f_cur ? g_cur : 0; g <= f; ++g) {
+                                    const auto& queued = bucket_at(f, g);
+                                    if (queued.empty()) continue;
+                                    if (queued.size() >= CPU_TRACE_BIT - nodes.size()) throw bad_alloc();
+                                    buckets.push_back({static_cast<uint32_t>(f), static_cast<uint32_t>(g),
+                                                       static_cast<uint32_t>(nodes.size()),
+                                                       static_cast<uint32_t>(queued.size())});
+                                    for (const auto& entry : queued) {
+                                        HandoffNode wire{};
+                                        memcpy(wire.board, entry.board.data(), sizeof(wire.board));
+                                        wire.trace = CPU_TRACE_BIT | static_cast<uint32_t>(prefix_ids.size());
+                                        prefix_ids.push_back(entry.trace);
+                                        nodes.push_back(wire);
+                                    }
+                                }
+                            }
+                            struct TransferContext {
+                                const SearchControl& control;
+                                FlatDepthTable& seen;
+                                vector<vector<FrontierNode>>& buckets;
+                                vector<HandoffHashEntry>& hashes;
+                                vector<HandoffNode>& nodes;
+                                vector<HandoffBucket>& descriptors;
+                                bool& transferred;
+                            } ctx{control, seen, global_buckets, hashes, nodes, buckets, transferred};
+                            transferred_hashes = hashes.size();
+                            HandoffRequest request{
+                                hashes.data(), nodes.data(), buckets.data(), static_cast<uint32_t>(hashes.size()),
+                                static_cast<uint32_t>(nodes.size()), static_cast<uint32_t>(buckets.size()),
+                                static_cast<uint32_t>(upper), live, options->memory_preset,
+                                [](void* p) { return static_cast<TransferContext*>(p)->control.interrupt(true); },
+                                [](void* p) {
+                                    auto& c = *static_cast<TransferContext*>(p);
+                                    c.control.sample_memory();
+                                    c.seen.release();
+                                    vector<vector<FrontierNode>>().swap(c.buckets);
+                                    vector<HandoffHashEntry>().swap(c.hashes);
+                                    vector<HandoffNode>().swap(c.nodes);
+                                    vector<HandoffBucket>().swap(c.descriptors);
+                                    c.transferred = true;
+                                }, &ctx};
+                            HandoffResult decoded{};
+                            hybrid->cpu_pre_handoff_ms = chrono::duration<double, milli>(Clock::now() - proof_start).count();
+                            const int status = prove(&request, &decoded, hybrid);
+                            hybrid->gpu_max_kernel_ms = decoded.max_kernel_ms;
+                            gpu_expanded = decoded.expanded;
+                            control.sample_memory();
+                            if (transferred) {
+                                if (best_trace && status != SHENZHEN_CANCELLED) {
+                                    vector<Move> shorter;
+                                    build_path(*best_trace, traces, shorter);
+                                    best_path.swap(shorter);
+                                }
+                                best_trace.reset();
+                                if (decoded.length && status != SHENZHEN_CANCELLED) {
+                                    const auto prefix = decoded.prefix & ~CPU_TRACE_BIT;
+                                    vector<Move> joined;
+                                    if ((decoded.prefix & CPU_TRACE_BIT) && prefix < prefix_ids.size() &&
+                                        decoded.length <= size(decoded.suffix)) {
+                                        build_path(prefix_ids[prefix], traces, joined);
+                                    }
+                                    if (!(decoded.prefix & CPU_TRACE_BIT) || prefix >= prefix_ids.size() ||
+                                        joined.size() + decoded.length != decoded.upper ||
+                                        decoded.upper >= best_path.size()) {
+                                        restart_cpu = true;
+                                    } else {
+                                        for (unsigned i = 0; i < decoded.length; ++i) {
+                                            const auto& action = decoded.suffix[i];
+                                            joined.push_back(PackedAction{action.from, action.to, action.count}.move());
+                                        }
+                                        best_path.swap(joined);
+                                        ++details.refinement_solutions;
+                                        if (timeline) {
+                                            timeline->solutions.push_back(measure_solution(
+                                                timeline->start, timeline->first_hash_entries + hybrid->gpu_hash_entries,
+                                                best_path.size(), control.phase_memory));
+                                        }
+                                    }
+                                }
+                                restart_cpu = restart_cpu || status == SHENZHEN_CUDA_FALLBACK;
+                                abort_status.store(restart_cpu ? SHENZHEN_MEMORY_LIMIT : status, memory_order_relaxed);
+                                break;
+                            }
+                            if (status == SHENZHEN_TIMED_OUT || status == SHENZHEN_CANCELLED) {
+                                abort_status.store(status, memory_order_relaxed);
+                                break;
+                            }
+                        }
+                    }
+                }
                 atomic<size_t> next_idx{0};
                 constexpr size_t CHUNK = 64;
 
@@ -693,6 +833,7 @@ inline int fast_prove_optimal(const State& initial_state, int cores, const Searc
 
                         ++work.expanded;
                         const int n_moves = fast_generate_moves(state, actions, pc.suit_mask);
+                        int defer_f = max_f;
                         for (int m = 0; m < n_moves; ++m) {
                             ++work.generated;
                             uint16_t csuit[3] = {pc.suit_mask[0], pc.suit_mask[1], pc.suit_mask[2]};
@@ -717,7 +858,7 @@ inline int fast_prove_optimal(const State& initial_state, int cores, const Searc
                                     if (timeline) {
                                         timeline->solutions.push_back(measure_solution(
                                             timeline->start, timeline->first_hash_entries + seen.size(),
-                                            static_cast<size_t>(child_g)));
+                                            static_cast<size_t>(child_g), control.phase_memory));
                                     }
                                     if (child_g <= f_cur) {
                                         found_optimal_in_f.store(true, memory_order_relaxed);
@@ -734,7 +875,23 @@ inline int fast_prove_optimal(const State& initial_state, int cores, const Searc
                             // Stage A: O(1) incremental base lower bound (only dirty columns).
                             ChildLBState clb;
                             const int h_base = fast_base_lower_bound_inc(child, pc, dirty_cols, clb);
-                            if (child_g + h_base >= f_cap) continue;
+                            const int base_f = child_g + h_base;
+                            if (base_f >= f_cap) continue;
+                            if (low && base_f > f_cur) {
+                                // A base-LB floor avoids the full bound until this child could fit.
+                                defer_f = min(defer_f, base_f);
+                                continue;
+                            }
+
+                            int next_f = 0;
+                            if (low) {
+                                next_f = child_g + fast_finish_lower_bound_inc(child, clb, csuit);
+                                if (next_f >= f_cap) continue;
+                                if (next_f > f_cur) {
+                                    defer_f = min(defer_f, next_f);
+                                    continue;
+                                }
+                            }
 
                             // Duplicate-first: reject ~70% duplicate children before expensive
                             // dead-end relaxation, ring packing, or static +1 fallback.
@@ -749,8 +906,8 @@ inline int fast_prove_optimal(const State& initial_state, int cores, const Searc
                             }
 
                             // Stage B: cached exact ring packing + static +1 fallback (only on admitted states).
-                            const int h = fast_finish_lower_bound_inc(child, clb, csuit);
-                            const int next_f = child_g + h;
+                            if (!low) next_f = child_g + fast_finish_lower_bound_inc(child, clb, csuit);
+                            next_f = max(next_f, f_cur);
                             if (next_f >= f_cap) continue;
 
                             uint64_t tid = (static_cast<uint64_t>(my_traces.size()) << trace_worker_bits) | owner;
@@ -760,7 +917,10 @@ inline int fast_prove_optimal(const State& initial_state, int cores, const Searc
                                 my_traces.push_back({tid, {committed[k].from, committed[k].to, committed[k].count}});
                                 tid = next_tid;
                             }
-                            out_by_dg[n_comm][next_f].push_back({fast_pack_raw(child), tid});
+                            out_by_dg[1 + n_comm][next_f].push_back({fast_pack_raw(child), tid});
+                        }
+                        if (low && defer_f < static_cast<int>(best_length.load(memory_order_relaxed))) {
+                            out_by_dg[0][defer_f].push_back(node);
                         }
                     }
                 };
@@ -815,6 +975,7 @@ inline int fast_prove_optimal(const State& initial_state, int cores, const Searc
                     });
                 }
 
+                if (n_nodes >= 128) control.sample_memory();
                 // Free the expanded layer immediately.
                 vector<FrontierNode>().swap(frontier);
 
@@ -828,8 +989,8 @@ inline int fast_prove_optimal(const State& initial_state, int cores, const Searc
                 const int active_workers = (n_nodes < 128 || cores <= 1) ? 1 : pool.worker_count();
                 for (int w = 0; w < active_workers; ++w) {
                     auto& out_by_dg = worker_states[w].out_by_dg;
-                    for (int k = 0; k < 4; ++k) {
-                        const int target_g = g_cur + 1 + k;
+                    for (int k = low ? 0 : 1; k <= 4; ++k) {
+                        const int target_g = g_cur + k;
                         for (int f = f_cur; f < known_upper; ++f) {
                             auto& src = out_by_dg[k][f];
                             if (src.empty()) continue;
@@ -860,18 +1021,31 @@ inline int fast_prove_optimal(const State& initial_state, int cores, const Searc
         final_status = SHENZHEN_MEMORY_LIMIT;
     }
 
+    control.sample_memory();
     pool.stop();
 
     Counters total_work;
     for (const auto& ws : worker_states) total_work += ws.work;
+    total_work.expanded += gpu_expanded;
     details.refinement_max_depth = total_work.max_depth;
     if (stats) *stats = total_work;
-    if (hash_entries) *hash_entries = seen.size();
+    if (hash_entries) *hash_entries = transferred ? max(transferred_hashes, hybrid->gpu_hash_entries) : seen.size();
 
     if (best_trace && final_status != SHENZHEN_CANCELLED) {
         vector<Move> shorter;
         build_path(*best_trace, traces, shorter);
         best_path.swap(shorter);
+    }
+    if (restart_cpu && final_status != SHENZHEN_CANCELLED) {
+        hybrid->gpu_fallback = 1;
+        vector<vector<SearchTrace>>().swap(traces);
+        vector<WorkerState>().swap(worker_states);
+        const int interrupt = control.interrupt(true);
+        if (interrupt != SHENZHEN_SOLVED) return interrupt;
+        ShenzhenSolveOptions cpu = *options;
+        cpu.backend = SHENZHEN_BACKEND_CPU;
+        return fast_prove_optimal(initial_state, cores, control, best_path, details,
+                                  hash_entries, timeline, stats, &cpu, hybrid);
     }
     return final_status;
 }

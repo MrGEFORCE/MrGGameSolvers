@@ -307,7 +307,7 @@ theorem forcedRuns_cons_eq (floor : Nat) (card : Card) (below : List Card) :
 
 /-- On a contiguous run, once adding one card raises the count, the open run
     is marked and no further card in that run can raise it again. -/
-private theorem forcedRuns_add_run_credit (floor : Nat) (front back : List Card)
+theorem forcedRuns_add_run_credit (floor : Nat) (front back : List Card)
     (run : isRun front = true) :
     (forcedRuns floor (front ++ back)).2 ≤
       (forcedRuns floor back).2 + (if (forcedRuns floor (front ++ back)).1 then 1 else 0) := by

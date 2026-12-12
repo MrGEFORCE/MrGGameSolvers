@@ -14,6 +14,9 @@ h1,h2,p { margin:0; }
 h1 { font-size:clamp(25px,4vw,36px); letter-spacing:.035em; line-height:1.2; }
 .masthead p { margin-top:8px; color:#b9dbd9; font-size:13px; }
 main { padding-block:24px; }
+.scope-banner { margin-bottom:16px; padding:11px 16px; border-radius:9px; background:#e7f4f1; border:1px solid #bfe0d9; border-left:4px solid var(--accent); color:#164642; font-size:13px; display:flex; align-items:center; justify-content:space-between; gap:12px; flex-wrap:wrap; }
+.scope-banner strong { color:#0b5f55; }
+.scope-banner span { color:var(--muted); }
 .filters { display:flex; align-items:end; gap:14px; flex-wrap:wrap; margin-bottom:18px; }
 .filters label { display:grid; gap:4px; color:var(--muted); font-size:13px; }
 .filters p { margin-left:auto; color:var(--muted); font-size:13px; }
@@ -70,6 +73,10 @@ tr:hover td { background:#f5faf9; }
 <body>
 <header class="masthead"><div class="container"><h1>深圳纸牌 · 求解看板</h1><p id="generated"></p></div></header>
 <main class="container">
+  <div class="scope-banner" role="note" id="scope-banner">
+    <div><strong>统计口径：</strong>仅统计「CUDA 混合 + 高性能版」模式下的对局数据；纯 CPU、省内存版及其他求解策略记录不计入统计。</div>
+    <span id="scope-summary"></span>
+  </div>
   <div class="filters">
     <label>时间范围<select id="period"><option value="all">全部历史</option><option value="1">最近 24 小时</option><option value="7">最近 7 天</option><option value="30">最近 30 天</option></select></label>
     <label>运行批次<select id="run"><option value="all">全部批次</option></select></label>
@@ -83,14 +90,13 @@ tr:hover td { background:#f5faf9; }
     <div class="card"><p class="metric-label">最优解时间 · 中位数</p><strong id="optimal-time" class="metric-value"></strong><small id="optimal-time-tail"></small></div>
     <div class="card"><p class="metric-label">加时改善率</p><strong id="improve-rate" class="metric-value"></strong><small id="improve-rate-note"></small></div>
   </section>
-  <section class="panel route-panel" id="production-replay" aria-label="正式流程回测" hidden>
-    <h2>正式流程回测</h2><p id="replay-note" class="note"></p>
+  <section class="panel route-panel" aria-label="当前求解结果">
+    <h2>当前求解结果</h2><p id="search-summary-note" class="note"></p>
     <div class="route-metrics">
-      <div><small>已回测 / 总牌面</small><strong id="replay-processed"></strong></div>
-      <div><small>已找到路线</small><strong id="replay-solved"></strong></div>
-      <div><small>本次证明最短</small><strong id="replay-proved"></strong></div>
+      <div><small>已存开局路线</small><strong id="search-solved"></strong></div>
+      <div><small>已证明最优</small><strong id="search-proved"></strong></div>
+      <div><small>实际交接 GPU</small><strong id="search-gpu"></strong></div>
     </div>
-    <div id="replay-details" class="submetrics"></div>
   </section>
   <section class="panel route-panel" aria-label="路线存储">
     <h2>路线存储</h2><p id="route-note" class="note"></p>
@@ -112,8 +118,8 @@ tr:hover td { background:#f5faf9; }
   <div class="plots">
     <section class="panel"><h2>首解耗时分布</h2><p id="timing-note" class="note"></p><ul class="bar-list" id="timing"></ul><div id="outcomes" class="outcomes"></div></section>
     <section class="panel"><h2>最优解耗时分布</h2><p id="optimal-timing-note" class="note"></p><ul class="bar-list" id="optimal-timing"></ul></section>
-    <section class="panel"><h2>加时前峰值内存</h2><p id="memory-note" class="note"></p><ul class="bar-list" id="opening-memory"></ul></section>
-    <section class="panel"><h2>加时后峰值内存</h2><p id="refinement-memory-note" class="note"></p><ul class="bar-list" id="refinement-memory"></ul></section>
+    <section class="panel"><h2>首解阶段峰值主机内存</h2><p id="memory-note" class="note"></p><ul class="bar-list" id="opening-memory"></ul></section>
+    <section class="panel"><h2>加时阶段峰值主机内存</h2><p id="refinement-memory-note" class="note"></p><ul class="bar-list" id="refinement-memory"></ul></section>
     <section class="panel"><h2>加时节省步数分布</h2><p id="gain-note" class="note"></p><ul class="bar-list" id="savings"></ul><div id="details" class="submetrics"></div></section>
     <section class="panel"><h2>最终选定步数</h2><p id="steps-note" class="note"></p><ul class="bar-list" id="selected-steps"></ul></section>
   </div>
@@ -125,7 +131,6 @@ tr:hover td { background:#f5faf9; }
 <script type="application/json" id="snapshot"><!-- history snapshot --></script>
 <script>
 const data=JSON.parse(document.getElementById('snapshot').textContent);
-const hasRouteStorage=Array.isArray(data.route_boards);
 const $=id=>document.getElementById(id);
 const fmt=new Intl.NumberFormat('zh-CN');
 const number=n=>n==null?'—':fmt.format(n);
@@ -137,42 +142,21 @@ const median=a=>a.length?(a[Math.floor((a.length-1)/2)]+a[Math.floor(a.length/2)
 const percentile=(a,p)=>a.length?a[Math.ceil(a.length*p)-1]:null;
 const sorted=values=>values.filter(Number.isFinite).sort((a,b)=>a-b);
 const openingPeak=r=>r.first_peak_memory_bytes ?? (r.refinement_ms==null ? r.peak_memory_bytes : null);
-const optimalTimeEdges=[5,10,20,50,100,200,500,1000,2000];
-const memoryEdges=[8,12,16,24,32,48,64,128];
-const refinementMemoryEdges=[16,24,32,48,64,128,256,512,1024];
-const stepEdges=[15,20,25,30,35,40,45,50];
+const optimalTimeEdges=[2,5,10,15,25,40,60,90,130,200,350,600,1000];
+const memoryEdges=[100,115,125,130,135,140,145,150,160,180,220];
+const refinementMemoryEdges=[110,125,135,140,145,150,160,175,190,210,240];
+const savingsEdges=[1,4,7,10,13,16,19,22,26];
+const stepEdges=[15,17,19,21,23,25,27,29,31,35];
 const status=r=>r.outcome==='no_solution'?(r.no_solution_reason || 'exhausted'):r.outcome;
 const statusNames={won:'获胜',exhausted:'穷尽无解',timeout:'超时',memory_limit:'内存上限',error:'异常',interrupted:'中断'};
 const routeStates=['未搜索','搜索未完成','未穷尽','穷尽无解','已穷尽'];
-const storedSteps=r=>!hasRouteStorage?'—':r.stored_steps==null?'未存':`${number(r.stored_steps)} 步`;
+const storedSteps=r=>r.stored_steps==null?'未存':`${number(r.stored_steps)} 步`;
 const optimalSteps=r=>r.optimal_steps==null?'—':`${number(r.optimal_steps)} 步`;
-const searchState=r=>hasRouteStorage?(routeStates[r.search_state] ?? routeStates[0]):'—';
+const searchState=r=>routeStates[r.search_state] ?? routeStates[0];
 const matchesOutcome=(r,name)=>name==='all'||status(r)===name||(name==='other'&&['error','interrupted'].includes(status(r)));
 function el(tag,value='') { const node=document.createElement(tag); node.textContent=value; return node; }
 function set(id,value) { $(id).textContent=value; }
 function captionList(id,entries) { $(id).replaceChildren(...entries.map(text=>el('span',text))); }
-if (data.production_replay) {
-    const r=data.production_replay;
-    const cap=r.budget_ms ?? 2000;
-    set('replay-note',`首解 + 最优证明（上限 ${cap} ms）· DLL ${r.solver_id.slice(4,16)}`);
-    set('replay-processed',`${number(r.processed)} / ${number(r.total)}`);
-    set('replay-solved',number(r.solved));
-    set('replay-proved',number(r.proved));
-    const replayDetails=[
-        `达到已知最短步数 ${number(r.matched_optimum)}`,
-        `穷尽无解 ${number(r.no_solution)}`, `未判定 ${number(r.inconclusive)}`,
-        `首解中位数 ${ms(r.first_median_ms)} · P95 ${ms(r.first_p95_ms)}`,
-    ];
-    if (r.optimal_median_ms!=null) {
-        replayDetails.push(`最优解中位数 ${ms(r.optimal_median_ms)} · P95 ${ms(r.optimal_p95_ms)}`);
-    }
-    const savedBase=r.saved_samples ?? r.refined;
-    replayDetails.push(r.improved!=null
-        ? `加时改善率 ${percent(r.improved,savedBase)}（${number(r.improved)}/${number(savedBase)}）· 合计省 ${number(r.saved_moves)} 步`
-        : `合计省 ${number(r.saved_moves)} 步`);
-    captionList('replay-details',replayDetails);
-    $('production-replay').hidden=false;
-}
 function bars(id,labels,values) {
     const max=Math.max(1,...values);
     $(id).replaceChildren(...labels.map((name,i)=>{
@@ -189,6 +173,7 @@ function bins(values,edges) {
     return counts;
 }
 const rangeLabels=edges=>[`<${edges[0]}`,...edges.slice(1).map((v,i)=>`${edges[i]}–${v}`),`≥${edges.at(-1)}`];
+const integerRangeLabels=edges=>[`<${edges[0]}`,...edges.slice(1).map((v,i)=>`${edges[i]}–${v-1}`),`≥${edges.at(-1)}`];
 let pageSize=25;
 function render() {
     const period=$('period').value, run=$('run').value, outcome=$('outcome').value;
@@ -214,6 +199,11 @@ function render() {
         :'暂无实玩最优记录');
     set('range',rows.length?`${date(rows.at(-1).ended_at)} 至 ${date(rows[0].ended_at)}`:'筛选范围内暂无记录');
     set('total',number(rows.length));
+    set('search-summary-note',`${number(rows.length)} 局 · 与汇总使用相同筛选条件`);
+    set('search-solved',number(rows.filter(r=>r.stored_steps!=null).length));
+    set('search-proved',number(optimalHits));
+    set('search-gpu',number(rows.filter(r=>r.used_gpu===1).length));
+    summarizeRoutes(rows);
     set('won',`${number(wins)} 胜 · ${number(exhaustedNoSol)} 无解 · 可解胜率 ${percent(wins,solvableTotal)}`);
     set('first',ms(median(times))); set('first-tail',`P95 ${ms(percentile(times,.95))} · 最长 ${ms(times.at(-1))}`);
     set('optimal-time',ms(median(optimalTimes))); set('optimal-time-tail',`P95 ${ms(percentile(optimalTimes,.95))} · 最长 ${ms(optimalTimes.at(-1))}`);
@@ -230,10 +220,10 @@ function render() {
     bars('opening-memory',rangeLabels(memoryEdges),bins(openingPeaks.map(n=>n/2**20),memoryEdges));
     set('refinement-memory-note',`${number(refinementPeaks.length)} 个有效样本 · 中位数 ${memory(median(refinementPeaks))} · P95 ${memory(percentile(refinementPeaks,.95))} · 单位 MiB`);
     bars('refinement-memory',rangeLabels(refinementMemoryEdges),bins(refinementPeaks.map(n=>n/2**20),refinementMemoryEdges));
-    const savings=[0,0,0,0,0];
-    for (const v of saved) savings[v===0?0:v<=3?1:v<=6?2:v<=10?3:4]++;
     set('gain-note',`${number(saved.length)} 个有省步记录的样本 · 改善率 ${percent(improved,saved.length)} · 单位步`);
-    bars('savings',['0','1–3','4–6','7–10','11+'],savings);
+    const savingsLabels=integerRangeLabels(savingsEdges);
+    savingsLabels[0]='0';
+    bars('savings',savingsLabels,bins(saved,savingsEdges));
     const solutionCounts=sorted(refined.map(r=>r.refinement_solutions));
     captionList('details',[
         `加时解数中位数 ${number(median(solutionCounts))}`,
@@ -243,9 +233,7 @@ function render() {
     ]);
     const selectedSteps=sorted(rows.map(r=>r.selected_steps));
     set('steps-note',`${number(selectedSteps.length)} 个有效样本 · 中位数 ${number(median(selectedSteps))} · 单位步`);
-    const stepLabels=rangeLabels(stepEdges);
-    for(let i=1;i<stepEdges.length;i++)stepLabels[i]=`${stepEdges[i-1]}–${stepEdges[i]-1}`;
-    bars('selected-steps',stepLabels,bins(selectedSteps,stepEdges));
+    bars('selected-steps',integerRangeLabels(stepEdges),bins(selectedSteps,stepEdges));
     $('records').replaceChildren(...rows.slice(0,pageSize).map(r=>{
         const tr=el('tr'); const result=status(r);
         const flag=liveOptimalFlag(r);
@@ -268,13 +256,35 @@ function render() {
     set('table-note',`显示 ${number(Math.min(pageSize,rows.length))} / ${number(rows.length)} 局 · 最近结束优先`);
     $('more').hidden=pageSize>=rows.length;
 }
-const researchBoards=hasRouteStorage?data.route_boards.sort((a,b)=>b.search_state-a.search_state||a.case_id.localeCompare(b.case_id)):[];
+let currentBoards=[];
 let routePageSize=25;
+function summarizeRoutes(rows) {
+    const boards=new Map();
+    for (const row of rows) {
+        if (!row.case_id) continue;
+        const prev=boards.get(row.case_id);
+        if (!prev) {
+            boards.set(row.case_id,{...row,source:`${row.run_id} / ${row.deal}`});
+            continue;
+        }
+        if (row.stored_steps!=null && (prev.stored_steps==null || row.stored_steps<prev.stored_steps))
+            prev.stored_steps=row.stored_steps;
+        if (row.optimal_steps!=null && (prev.optimal_steps==null || row.optimal_steps<prev.optimal_steps))
+            prev.optimal_steps=row.optimal_steps;
+        prev.search_state=Math.max(prev.search_state,row.search_state);
+    }
+    currentBoards=[...boards.values()];
+    set('route-note',`${number(currentBoards.length)} 个开局牌面 · 来自当前筛选的对局`);
+    set('route-saved',number(currentBoards.filter(r=>r.stored_steps!=null).length));
+    set('route-searched',number(currentBoards.filter(r=>r.search_state===2||r.search_state===3||r.search_state===4).length));
+    set('route-optimal',number(currentBoards.filter(r=>r.optimal_steps!=null).length));
+    renderRouteStorage();
+}
 function renderRouteStorage() {
     const selection=$('route-filter').value;
     const tests={all:()=>true,optimal:r=>r.optimal_steps!=null,candidate:r=>r.stored_steps!=null&&r.optimal_steps==null,
-        missing:r=>r.stored_steps==null,'no-solution':r=>r.search_state===3};
-    const rows=researchBoards.filter(tests[selection]);
+        missing:r=>r.stored_steps==null&&r.search_state!==3,'no-solution':r=>r.search_state===3};
+    const rows=currentBoards.filter(tests[selection]);
     $('route-records').replaceChildren(...rows.slice(0,routePageSize).map(r=>{
         const tr=el('tr');
         tr.append(el('td',r.case_id.slice(0,12)),el('td',r.source),el('td',storedSteps(r)),el('td',searchState(r)));
@@ -286,24 +296,19 @@ function renderRouteStorage() {
     set('route-range',`显示 ${number(Math.min(routePageSize,rows.length))} / ${number(rows.length)} 个牌面`);
     $('route-more').hidden=routePageSize>=rows.length;
 }
-if (hasRouteStorage) {
-    set('route-note',`${number(researchBoards.length)} 个开局牌面，含归档。全局最优解需穷尽更短路线的搜索。`);
-    set('route-saved',number(researchBoards.filter(r=>r.stored_steps!=null).length));
-    set('route-searched',number(researchBoards.filter(r=>r.search_state===2||r.search_state===4).length));
-    set('route-optimal',number(researchBoards.filter(r=>r.optimal_steps!=null).length));
-    $('route-filter').addEventListener('change',()=>{ routePageSize=25; renderRouteStorage(); });
-    $('route-more').addEventListener('click',()=>{ routePageSize+=25; renderRouteStorage(); });
-    renderRouteStorage();
-} else {
-    set('route-note','当前看板服务缺少路线数据。重启看板服务后刷新页面。');
-    for (const id of ['route-saved','route-searched','route-optimal']) set(id,'—');
-    $('route-details').hidden=true;
-}
+$('route-filter').addEventListener('change',()=>{ routePageSize=25; renderRouteStorage(); });
+$('route-more').addEventListener('click',()=>{ routePageSize+=25; renderRouteStorage(); });
 set('generated',`${window.location.protocol === 'http:' ? '数据库读取时间' : '数据快照'} ${date(data.generated_at)}`);
+if (data.scope) {
+    const s=data.scope;
+    set('scope-summary',s.excluded_deals>0
+        ?`已纳入 ${number(s.included_deals)} 局 · 已排除 ${number(s.excluded_deals)} 局其他模式记录`
+        :`当前库内全部 ${number(s.included_deals)} 局均符合该统计口径`);
+}
 for (const value of [...new Set(data.rows.map(r=>r.run_id))]) {
     const option=el('option',value); option.value=value; $('run').append(option);
 }
-for (const id of ['period','run','outcome']) $(id).addEventListener('change',()=>{ pageSize=25; render(); });
+for (const id of ['period','run','outcome']) $(id).addEventListener('change',()=>{ pageSize=25; routePageSize=25; render(); });
 $('more').addEventListener('click',()=>{ pageSize+=25; render(); });
 if (window.location.protocol === 'http:') {
     window.addEventListener('pageshow',event=>{ if(event.persisted) window.location.reload(); });

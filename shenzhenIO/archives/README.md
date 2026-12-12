@@ -25,6 +25,13 @@
 | 2026-12-09 02:05:00 | [Lean 4 形式化认证优化（P1-B 环打包 + B1 强制收集 + Phase-1 安全提交）1,434 局全量配对回测](experiments/20261209-020500-lean-certified-optimizations/README.md) |
 | 2026-12-09 14:55:00 | [CPU 热路径无损工程加速（增量哈希 + 增量下界 + 1024 分片自旋锁）1,434 局全量配对实验](experiments/20261209-145500-hotpath-incremental-spinlock/README.md) |
 | 2026-12-09 20:55:00 | [终版数学下界与 CPU 热路径收官优化（纯字牌环 + 去重优先下界 + x86-64-v3）1,434 局全量配对实验](experiments/20261209-205500-final-math-perf/README.md) |
+| 2026-12-10 22:50:00 | [真实发牌随机性审计（5,601 局）、100,000 局精确可解率与 10,000 局精确最优步数普查](experiments/20261210-225000-deal-randomness-and-census/README.md) |
+| 2026-12-11 00:10:00 | [CUDA 阶段一：1,434 局历史正确性回归](experiments/20261211-001000-cuda-stage1/README.md) |
+| 2026-12-11 00:55:00 | [CUDA 阶段一：按展开量抽测](experiments/20261211-005500-cuda-stage1-stratified/README.md) |
+| 2026-12-11 01:15:00 | [CUDA v2 全显存常驻重构与分层性能验收（1,434 局 64.86 s / 千万级难局 4.1×–5.6×）](experiments/20261211-011500-cuda-v2-gpu-resident/README.md) |
+| 2026-12-11 23:26:12 | [生产单局 CPU/CUDA 混合求解器、双内存预设与数据库回放](experiments/20261211-232612-hybrid-cuda-production/README.md) |
+| 2026-12-12 02:05:52 | [单局混合 CUDA v2 调优、WDDM 内存口径与 5,631 局回放](experiments/20261212-020552-hybrid-cuda-v2-tuning/README.md) |
+| 2026-12-12 10:43:50 | [当前生产 DLL 单局 CPU/CUDA 混合分档配对](experiments/20261212-104350-single-cuda-stratified/README.md) |
 
 - [测试用图索引](test-images/README.md) 记录历史截图命名。本地图像保存在数据目录的 `test-images/`。
 - [旧版求解器算法源码归档（2026-12-08）](legacy-solver-20261208/README.md) 保留生产版迁移至 POD + 分层同步 A* 引擎之前的完整 C++ 求解器代码快照。

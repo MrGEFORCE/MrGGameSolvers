@@ -2,7 +2,7 @@
 
 **简体中文** · [English](README.en.md)
 
-Windows 上的 SHENZHEN I/O 纸牌助手。它从游戏窗口识别牌面，用纯 POD + 分层同步 A* 引擎求解并严格证明全局最优，再按需在游戏里执行并验证路线；核心下界、死局判据与支配剪枝均已完成 **Lean 4.36.0 机检形式化证明**（21 模块、0 `sorry`/0 自定义公理），并附广义游戏 NP-hard 严格证明。也可以只判断有解、离线回测、寻找最短路线，或在本地看板查看历史数据。
+Windows 上的 SHENZHEN I/O 纸牌助手。它从游戏窗口识别牌面，用纯 POD + 分层同步 A* 与可选单局 **CPU/CUDA 混合求解器**（支持高性能版与 PEA* 省内存版）求解并严格证明全局最优，再按需在游戏里执行并验证路线；核心下界、静态 +1 兜底、原生 0-Buffer 死局循环与支配剪枝均已完成 **Lean 4.36.0 全栈机检形式化证明**（25 模块、0 `sorry`/0 自定义公理），并附广义游戏 NP-hard 严格证明与 10 万/1 万局随机性/可解率普查。也可以只判断有解、离线回测、寻找最短路线，或在本地看板查看历史数据。
 
 新会话从 [AGENTS.md](AGENTS.md) 开始。算法与数据口径见 [求解器说明](docs/solver.md)，性能回测默认要求见 [性能回测规范](docs/benchmarking.md)，数学调研、形式化进度与后续规划见 [数学结构调研](docs/math_research.md)、[Lean 攻关任务书](docs/lean_tasks.md)、[后续路线图](docs/roadmap.md) 与 [IEEE Letters 论文](docs/tex/main.pdf)，选型依据见 [实验沿革](docs/experiments.md) 和 [原始归档索引](archives/README.md)。
 
@@ -29,7 +29,7 @@ PowerShell 无法运行激活脚本时，可以直接用 `.\.venv\Scripts\python
 
 | 入口 | 命令与用途 |
 | --- | --- |
-| 桌面 GUI | `python gui.py`。默认载入 `cppSolver/build/shenzhen_solver.dll`，也可传 `--dll 路径`。打开游戏的纸牌界面后，使用「开始」或 `F9` 启停，默认无尽模式，也支持指定局数。「仅判有解」识别和求解后停在第一步操作之前。实际识别和回放需要游戏窗口处于前台。 |
+| 桌面 GUI | `python gui.py`。默认载入 `cppSolver/build/shenzhen_solver.dll`，也可传 `--dll 路径`。探测到同目录的 CUDA 伴随库和可用显卡时，默认选择「CUDA 混合」和「高性能版」。其余情况下引擎固定为「纯 CPU」。打开游戏的纸牌界面后，使用「开始」或 `F9` 启停，默认无尽模式，也支持指定局数。「仅判有解」识别和求解后停在第一步操作之前。实际识别和回放需要游戏窗口处于前台。 |
 | 原生文本求解 | `.\cppSolver\build\cppSolver.exe cppSolver\input.txt .local-data\solver-output.txt`。输入是文本牌面，输出首行为 `FOUND <步数>` 或 `NO_SOLUTION`，有解时后续每行一条动作。这个入口调用 C ABI 并传入零超时。 |
 | 识别与回放 CLI | `python autoplay.py --solver cppSolver/build/cppSolver.exe`。读取前台窗口并打印牌面和路线。加 `--play` 会实际操作游戏，可用 `--limit 100` 设置最多验证的动作数。连续开局和续跑用 GUI。 |
 | 实时看板 | 双击 `open_dashboard.pyw` 或运行 `python open_dashboard.pyw`。入口会启动或复用 `http://127.0.0.1:8766/`，并打开浏览器。服务运行时也可直接打开 `dashboard/report.html`。每次打开或刷新都会重读 SQLite。 |
@@ -78,9 +78,9 @@ python -m cppSolver.benchmarks.backtest_history space --replay .local-data/backt
 | [`cppSolver/`](cppSolver/) | 规则、搜索、C ABI 头文件、ctypes 绑定、文本求解器。`benchmarks/` 包含原生对照工具和离线 Python 脚本。DLL、文本求解器和 benchmark 共用 `build/`，可随时重建。 |
 | [`storage/`](storage/) | `timing_history.py` 管实际游玩统计，`route_history.py` 管开局语料和版本化路线，`run_log.py` 留运行事件和失败证据。 |
 | [`dashboard/`](dashboard/) | 本地只读 HTTP 看板和模板。运行中切换到新版 Python 代码时，重启看板服务再刷新。 |
-| [`tests/`](tests/) | 自动回放、完成区定位、统计与路线存储回归测试（30 项单测）。 |
-| [`lean/`](lean/ShenzhenRules.lean) | Lean 4.36.0 形式化验证工程（21 模块，0 `sorry`/0 `admit`/0 自定义公理），认证规则汇合性、对称消除、精确环打包（含纯字牌环）一致性下界、0-Buffer 死局证书、B1 强版最优性与图搜索安全偏序规约。 |
-| [`docs/`](docs/solver.md) | 算法与数据口径、[性能回测规范](docs/benchmarking.md)、[广义复杂度证明](docs/generalized_complexity.md)、`cuda_plan.md`、`math_research.md`、`lean_tasks.md`、`roadmap.md`、参考文献 [`docs/ref/`](docs/ref/) 与 IEEE Transactions Letters 论文 [`docs/tex/main.pdf`](docs/tex/main.pdf)。 |
+| [`tests/`](tests/) | 自动回放、完成区定位、统计与路线存储、CUDA 混合降级与 GUI/看板回归测试（41 项单测）。 |
+| [`lean/`](lean/ShenzhenRules.lean) | Lean 4.36.0 形式化验证工程（25 模块，0 `sorry`/0 `admit`/0 自定义公理），全栈认证规则汇合性、对称消除、精确环打包（含纯字牌环与静态 +1 兜底）一致性下界、0-Buffer 原生循环死局证书、B1 强版最优性与图搜索安全偏序规约。 |
+| [`docs/`](docs/solver.md) | 算法与数据口径、[性能回测规范](docs/benchmarking.md)、[广义复杂度证明](docs/generalized_complexity.md)、[混合 CUDA 架构设计](docs/hybrid_solver_design.md)、[v2 调优方案](docs/hybrid_solver_v2_tuning.md)、`cuda_plan.md`、`math_research.md`、`lean_tasks.md`、`roadmap.md`、参考文献 [`docs/ref/`](docs/ref/) 与 IEEE Transactions Letters 论文 [`docs/tex/main.pdf`](docs/tex/main.pdf)。 |
 | `.local-data/` | 本地历史库 `stats.sqlite3`、`logs/` 留证、`experiments/` 原始结果、`archives/` 旧记录和回滚包。整个目录由 Git 忽略。 |
 | [`archives/`](archives/README.md) | 可分享的实验报告、必要的对照脚本和测试图索引。 |
 

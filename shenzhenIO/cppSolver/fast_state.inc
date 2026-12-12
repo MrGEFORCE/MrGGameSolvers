@@ -1,6 +1,12 @@
 // Pure-POD, allocation-free game state and transition engine.
 // Designed for high-throughput CPU optimal proofs and direct reuse in CUDA kernels.
 
+#ifdef __CUDACC__
+#define SHENZHEN_HD __host__ __device__
+#else
+#define SHENZHEN_HD
+#endif
+
 namespace fast_solver {
 
 // Card encoding (0..32), identical to compact_search.inc:
@@ -68,15 +74,63 @@ constexpr uint32_t CAN_STACK_ON_MASK[33] = {
     build_stack_mask(32)
 };
 
-inline bool is_number(uint8_t c) { return c >= 1 && c <= 27; }
-inline bool is_word(uint8_t c) { return c >= CARD_WORD_FIRST && c <= CARD_WORD_LAST; }
+#ifdef __CUDACC__
+struct DeviceRuleTables {
+    uint8_t suit[33]{};
+    uint8_t rank[33]{};
+    uint16_t rank_bit[33]{};
+    uint32_t stack[33]{};
 
-inline bool can_stack(uint8_t card, uint8_t below) {
+    constexpr DeviceRuleTables() {
+        for (int i = 0; i < 33; ++i) {
+            suit[i] = CARD_SUIT[i];
+            rank[i] = CARD_RANK[i];
+            rank_bit[i] = CARD_RANK_BIT[i];
+            stack[i] = CAN_STACK_ON_MASK[i];
+        }
+    }
+};
+static __device__ __constant__ DeviceRuleTables device_rules{};
+#endif
+
+#ifdef __CUDA_ARCH__
+#define CARD_SUIT device_rules.suit
+#define CARD_RANK device_rules.rank
+#define CARD_RANK_BIT device_rules.rank_bit
+#define CAN_STACK_ON_MASK device_rules.stack
+#endif
+
+SHENZHEN_HD inline int bit_ctz(unsigned mask) {
+#ifdef __CUDA_ARCH__
+    return __ffs(static_cast<int>(mask)) - 1;
+#elif defined(_MSC_VER)
+    unsigned long index;
+    _BitScanForward(&index, mask);
+    return static_cast<int>(index);
+#else
+    return __builtin_ctz(mask);
+#endif
+}
+
+SHENZHEN_HD inline int bit_popcount(unsigned mask) {
+#ifdef __CUDA_ARCH__
+    return __popc(mask);
+#elif defined(_MSC_VER)
+    return static_cast<int>(__popcnt(mask));
+#else
+    return __builtin_popcount(mask);
+#endif
+}
+
+SHENZHEN_HD inline bool is_number(uint8_t c) { return c >= 1 && c <= 27; }
+SHENZHEN_HD inline bool is_word(uint8_t c) { return c >= CARD_WORD_FIRST && c <= CARD_WORD_LAST; }
+
+SHENZHEN_HD inline bool can_stack(uint8_t card, uint8_t below) {
     return card <= 27 && ((CAN_STACK_ON_MASK[below] >> card) & 1u) != 0;
 }
 
-inline int lowest_from_mask(uint16_t mask) {
-    return mask ? (__builtin_ctz(static_cast<unsigned>(mask)) + 1) : 10;
+SHENZHEN_HD inline int lowest_from_mask(uint16_t mask) {
+    return mask ? (bit_ctz(static_cast<unsigned>(mask)) + 1) : 10;
 }
 
 struct FastState {
@@ -102,6 +156,7 @@ struct Hash128 {
     uint64_t h2;
 };
 
+#ifndef SHENZHEN_DEVICE_ONLY
 inline FastState to_fast_state(const State& state) {
     FastState s{};
     s.live = state.live ? 1 : 0;
@@ -118,7 +173,9 @@ inline FastState to_fast_state(const State& state) {
     return s;
 }
 
-inline PackedBoard fast_pack_raw(const FastState& s) {
+#endif
+
+SHENZHEN_HD inline PackedBoard fast_pack_raw(const FastState& s) {
     PackedBoard packed{};
     int idx = 0;
     for (int c = 0; c < 8; ++c) {
@@ -132,7 +189,7 @@ inline PackedBoard fast_pack_raw(const FastState& s) {
     return packed;
 }
 
-inline void fast_unpack(const PackedBoard& packed, bool live, FastState& s) {
+SHENZHEN_HD inline void fast_unpack(const PackedBoard& packed, bool live, FastState& s) {
     s.live = live ? 1 : 0;
     int idx = 0;
     for (int c = 0; c < 8; ++c) {
@@ -148,7 +205,7 @@ inline void fast_unpack(const PackedBoard& packed, bool live, FastState& s) {
     s.free[2] = packed[idx++];
 }
 
-inline bool fast_is_goal(const FastState& s) {
+SHENZHEN_HD inline bool fast_is_goal(const FastState& s) {
     for (int c = 0; c < 8; ++c) {
         if (s.len[c] != 0) return false;
     }
@@ -158,7 +215,7 @@ inline bool fast_is_goal(const FastState& s) {
     return true;
 }
 
-inline void fast_auto_reduce_with_mask(FastState& s, uint16_t suit_mask[3], uint8_t& dirty_cols) {
+SHENZHEN_HD inline void fast_auto_reduce_with_mask(FastState& s, uint16_t suit_mask[3], uint8_t& dirty_cols) {
     int lowest[3] = {
         lowest_from_mask(suit_mask[0]),
         lowest_from_mask(suit_mask[1]),
@@ -220,7 +277,7 @@ inline void fast_auto_reduce_with_mask(FastState& s, uint16_t suit_mask[3], uint
     } while (changed);
 }
 
-inline void fast_auto_reduce(FastState& s) {
+SHENZHEN_HD inline void fast_auto_reduce(FastState& s) {
     uint16_t suit_mask[3] = {0, 0, 0};
     for (int c = 0; c < 8; ++c) {
         const uint8_t l = s.len[c];
@@ -237,7 +294,7 @@ inline void fast_auto_reduce(FastState& s) {
     fast_auto_reduce_with_mask(s, suit_mask, dummy_dirty);
 }
 
-inline int fast_movable_run_length(const FastState& s, int col) {
+SHENZHEN_HD inline int fast_movable_run_length(const FastState& s, int col) {
     const int l = s.len[col];
     if (l == 0) return 0;
     int first = l - 1;
@@ -247,7 +304,7 @@ inline int fast_movable_run_length(const FastState& s, int col) {
     return l - first;
 }
 
-inline int fast_collection_slot(const FastState& s, uint8_t word) {
+SHENZHEN_HD inline int fast_collection_slot(const FastState& s, uint8_t word) {
     for (int j = 0; j < 3; ++j) {
         if (s.free[j] == CARD_EMPTY || s.free[j] == word) return j;
     }
@@ -257,7 +314,7 @@ inline int fast_collection_slot(const FastState& s, uint8_t word) {
 // Generate all canonical-unique legal moves into `out` and return the count.
 // Eliminates only exact canonical symmetries (interchangeable empty columns/cells,
 // identical duplicate cards in free cells, and moving an entire column into an empty column).
-inline int fast_generate_moves(const FastState& s, FastAction* out, const uint16_t* known_suit_mask = nullptr) {
+SHENZHEN_HD inline int fast_generate_moves(const FastState& s, FastAction* out, const uint16_t* known_suit_mask = nullptr) {
     int count = 0;
 
     // 1. Dragon collection
@@ -391,7 +448,7 @@ inline int fast_generate_moves(const FastState& s, FastAction* out, const uint16
     return count;
 }
 
-inline void fast_apply_move(const FastState& src, const FastAction& act, FastState& dst) {
+SHENZHEN_HD inline void fast_apply_move(const FastState& src, const FastAction& act, FastState& dst) {
     dst = src;
     if (act.from >= 14) {
         // Collect dragon
@@ -438,7 +495,7 @@ inline void fast_apply_move(const FastState& src, const FastAction& act, FastSta
 
 // Incremental version of fast_reduce_optimal reusing a maintained suit_mask and recording
 // all columns modified by auto_reduce or B1 commits in `dirty_cols`.
-inline int fast_reduce_optimal_b1_only(FastState& s, FastAction* committed,
+SHENZHEN_HD inline int fast_reduce_optimal_b1_only(FastState& s, FastAction* committed,
                                        uint16_t suit_mask[3], uint8_t& dirty_cols) {
     int n_committed = 0;
     while (true) {
@@ -494,7 +551,7 @@ inline int fast_reduce_optimal_b1_only(FastState& s, FastAction* committed,
     return n_committed;
 }
 
-inline int fast_reduce_optimal_inc(FastState& s, FastAction* committed,
+SHENZHEN_HD inline int fast_reduce_optimal_inc(FastState& s, FastAction* committed,
                                    uint16_t suit_mask[3], uint8_t& dirty_cols) {
     fast_auto_reduce_with_mask(s, suit_mask, dirty_cols);
     return fast_reduce_optimal_b1_only(s, committed, suit_mask, dirty_cols);
@@ -502,7 +559,7 @@ inline int fast_reduce_optimal_inc(FastState& s, FastAction* committed,
 
 // Assumes `src` is already reduced by `fast_reduce_optimal` (stable + no pending B1 commit)
 // and `parent_lowest` / `parent_limit` match `src`'s `suit_mask`.
-inline int fast_apply_move_optimal_inc(const FastState& src, const FastAction& act, FastState& dst,
+SHENZHEN_HD inline int fast_apply_move_optimal_inc(const FastState& src, const FastAction& act, FastState& dst,
                                        FastAction* committed, uint16_t suit_mask[3], uint8_t& dirty_cols,
                                        const int parent_lowest[3], int parent_limit) {
     dst = src;
@@ -584,7 +641,7 @@ inline int fast_apply_move_optimal_inc(const FastState& src, const FastAction& a
 //      and all 4 copies of `w` are exposed, collecting `w` into `slot` preserves
 //      the exact optimal manual action count: d*(s) = 1 + d*(step(s, collect(w, slot))).
 // Returns the number of committed B1 actions (at most 3).
-inline int fast_reduce_optimal(FastState& s, FastAction* committed) {
+SHENZHEN_HD inline int fast_reduce_optimal(FastState& s, FastAction* committed) {
     fast_auto_reduce(s);
     int n_committed = 0;
     while (true) {
@@ -639,7 +696,7 @@ inline int fast_reduce_optimal(FastState& s, FastAction* committed) {
     return n_committed;
 }
 
-inline int fast_apply_move_optimal(const FastState& src, const FastAction& act, FastState& dst, FastAction* committed) {
+SHENZHEN_HD inline int fast_apply_move_optimal(const FastState& src, const FastAction& act, FastState& dst, FastAction* committed) {
     dst = src;
     if (act.from >= 14) {
         const uint8_t word = static_cast<uint8_t>(CARD_WORD_FIRST + (act.from - 14));
@@ -680,7 +737,7 @@ inline int fast_apply_move_optimal(const FastState& src, const FastAction& act, 
 //      rank == lowest[suit] && rank <= min_low + 1 is committed immediately.
 //   3. Safe Dragon Collect: when >= 1 copy of dragon `w` is already in a free cell and
 //      all 4 copies are exposed, commit Collect(w) immediately (never reduces empty free cells).
-inline int fast_reduce_winnable(FastState& s, FastAction* committed) {
+SHENZHEN_HD inline int fast_reduce_winnable(FastState& s, FastAction* committed) {
     uint16_t suit_mask[3] = {0, 0, 0};
     for (int c = 0; c < 8; ++c) {
         const uint8_t l = s.len[c];
@@ -846,7 +903,7 @@ inline int fast_reduce_winnable(FastState& s, FastAction* committed) {
     return n_committed;
 }
 
-inline int fast_apply_move_winnable(const FastState& src, const FastAction& act, FastState& dst, FastAction* committed) {
+SHENZHEN_HD inline int fast_apply_move_winnable(const FastState& src, const FastAction& act, FastState& dst, FastAction* committed) {
     dst = src;
     if (act.from >= 14) {
         const uint8_t word = static_cast<uint8_t>(CARD_WORD_FIRST + (act.from - 14));
@@ -880,7 +937,7 @@ inline int fast_apply_move_winnable(const FastState& src, const FastAction& act,
 }
 
 // Native-integer version of blocked_without_buffer (exact same relaxation semantics).
-inline bool fast_blocked_without_buffer(const FastState& s) {
+SHENZHEN_HD inline bool fast_blocked_without_buffer(const FastState& s) {
     if (!s.live) return false;
     if (s.free[0] == CARD_EMPTY || s.free[1] == CARD_EMPTY || s.free[2] == CARD_EMPTY) return false;
     for (int c = 0; c < 8; ++c) {
@@ -977,54 +1034,87 @@ inline bool fast_blocked_without_buffer(const FastState& s) {
     return true;
 }
 
-// Exact maximum matching on an undirected graph over <= 8 columns (bitmask adjacency).
-inline int fast_max_matching_8(uint8_t mask, const uint8_t adj[8]) {
-    while (mask) {
-        const int v = __builtin_ctz(static_cast<unsigned>(mask));
-        const uint8_t vbit = static_cast<uint8_t>(1u << v);
-        const uint8_t nbrs = static_cast<uint8_t>(adj[v] & mask);
-        if (!nbrs) {
-            mask = static_cast<uint8_t>(mask & ~vbit);
-            continue;
+// Exact maximum matching on an undirected graph over <= 8 columns (iterative, zero stack recursion for GPU).
+SHENZHEN_HD inline int fast_max_matching_8(uint8_t init_mask, const uint8_t adj[8]) {
+    uint8_t stk_m[32];
+    uint8_t stk_s[32];
+    int sp = 0;
+    stk_m[sp] = init_mask;
+    stk_s[sp] = 0;
+    ++sp;
+    int best = 0;
+    while (sp > 0) {
+        --sp;
+        uint8_t mask = stk_m[sp];
+        const uint8_t sc = stk_s[sp];
+        if (sc > best) best = sc;
+        while (mask) {
+            const int pc = bit_popcount(static_cast<unsigned>(mask));
+            if (sc + (pc >> 1) <= best) break;
+            const int v = bit_ctz(static_cast<unsigned>(mask));
+            const uint8_t vbit = static_cast<uint8_t>(1u << v);
+            const uint8_t nbrs = static_cast<uint8_t>(adj[v] & mask);
+            if (!nbrs) {
+                mask = static_cast<uint8_t>(mask & ~vbit);
+                continue;
+            }
+            if (pc <= 3) {
+                if (sc + 1 > best) best = sc + 1;
+                break;
+            }
+            if (nbrs & static_cast<uint8_t>(nbrs - 1u)) {
+                stk_m[sp] = static_cast<uint8_t>(mask & ~vbit);
+                stk_s[sp] = sc;
+                ++sp;
+            }
+            for (uint8_t u_iter = nbrs; u_iter; u_iter &= static_cast<uint8_t>(u_iter - 1u)) {
+                const int u = bit_ctz(static_cast<unsigned>(u_iter));
+                stk_m[sp] = static_cast<uint8_t>(mask & ~vbit & ~(1u << u));
+                stk_s[sp] = static_cast<uint8_t>(sc + 1);
+                ++sp;
+            }
+            break;
         }
-        if (__builtin_popcount(static_cast<unsigned>(mask)) <= 3) return 1;
-        int best = 0;
-        for (uint8_t u_iter = nbrs; u_iter; u_iter &= static_cast<uint8_t>(u_iter - 1u)) {
-            const int u = __builtin_ctz(static_cast<unsigned>(u_iter));
-            const uint8_t rem = static_cast<uint8_t>(mask & ~vbit & ~(1u << u));
-            const int cand = 1 + fast_max_matching_8(rem, adj);
-            if (cand > best) best = cand;
-        }
-        // Degree-1 vertex v: matching (v, u) is always optimal, so only branch on skip if deg(v) >= 2.
-        if (nbrs & static_cast<uint8_t>(nbrs - 1u)) {
-            const int skip = fast_max_matching_8(static_cast<uint8_t>(mask & ~vbit), adj);
-            if (skip > best) best = skip;
-        }
-        return best;
     }
-    return 0;
+    return best;
 }
 
-// Exact maximum disjoint packing of 2-column edges and 3-column triples over <= 8 columns.
-inline int fast_max_ring_pack_8(uint8_t mask, const uint8_t adj[8], const uint8_t* tris, int n_tris) {
-    if (__builtin_popcount(static_cast<unsigned>(mask)) < 2) return 0;
-    const int v = __builtin_ctz(static_cast<unsigned>(mask));
-    const uint8_t vbit = static_cast<uint8_t>(1u << v);
-    const uint8_t without_v = static_cast<uint8_t>(mask & ~vbit);
-    int best = fast_max_ring_pack_8(without_v, adj, tris, n_tris);
-    for (uint8_t u_iter = static_cast<uint8_t>(adj[v] & without_v); u_iter;
-         u_iter &= static_cast<uint8_t>(u_iter - 1u)) {
-        const int u = __builtin_ctz(static_cast<unsigned>(u_iter));
-        const int cand = 1 + fast_max_ring_pack_8(
-            static_cast<uint8_t>(without_v & ~(1u << u)), adj, tris, n_tris);
-        if (cand > best) best = cand;
-    }
-    for (int i = 0; i < n_tris; ++i) {
-        const uint8_t tm = tris[i];
-        if ((tm & vbit) && (tm & mask) == tm) {
-            const int cand = 1 + fast_max_ring_pack_8(
-                static_cast<uint8_t>(mask & ~tm), adj, tris, n_tris);
-            if (cand > best) best = cand;
+// Exact maximum disjoint packing of 2-column edges and 3-column triples over <= 8 columns (iterative for GPU).
+SHENZHEN_HD inline int fast_max_ring_pack_8(uint8_t init_mask, const uint8_t adj[8], const uint8_t* tris, int n_tris) {
+    uint8_t stk_m[64];
+    uint8_t stk_s[64];
+    int sp = 0;
+    stk_m[sp] = init_mask;
+    stk_s[sp] = 0;
+    ++sp;
+    int best = 0;
+    while (sp > 0) {
+        --sp;
+        const uint8_t mask = stk_m[sp];
+        const uint8_t sc = stk_s[sp];
+        if (sc > best) best = sc;
+        const int pc = bit_popcount(static_cast<unsigned>(mask));
+        if (pc < 2 || sc + (pc >> 1) <= best) continue;
+        const int v = bit_ctz(static_cast<unsigned>(mask));
+        const uint8_t vbit = static_cast<uint8_t>(1u << v);
+        const uint8_t without_v = static_cast<uint8_t>(mask & ~vbit);
+        stk_m[sp] = without_v;
+        stk_s[sp] = sc;
+        ++sp;
+        for (uint8_t u_iter = static_cast<uint8_t>(adj[v] & without_v); u_iter;
+             u_iter &= static_cast<uint8_t>(u_iter - 1u)) {
+            const int u = bit_ctz(static_cast<unsigned>(u_iter));
+            stk_m[sp] = static_cast<uint8_t>(without_v & ~(1u << u));
+            stk_s[sp] = static_cast<uint8_t>(sc + 1);
+            ++sp;
+        }
+        for (int i = 0; i < n_tris; ++i) {
+            const uint8_t tm = tris[i];
+            if ((tm & vbit) && (tm & mask) == tm) {
+                stk_m[sp] = static_cast<uint8_t>(mask & ~tm);
+                stk_s[sp] = static_cast<uint8_t>(sc + 1);
+                ++sp;
+            }
         }
     }
     return best;
@@ -1040,7 +1130,7 @@ inline int fast_max_ring_pack_8(uint8_t mask, const uint8_t adj[8], const uint8_
 // Identity: any ring touching a column with colBound[c] >= 1 has net gain <= 0 over
 // omitting it, so maxRingPackBound(s) === baseLowerBound(s) + max disjoint pack of
 // certified rings supported on columns with colBound[c] == 0.
-inline int fast_extra_ring_pack_from_masks(const FastState& s,
+SHENZHEN_HD inline int fast_extra_ring_pack_from_masks(const FastState& s,
                                            const uint8_t low_mask[3][3],
                                            const uint8_t dd_mask[3][3],
                                            const uint8_t num_over_d[3],
@@ -1078,12 +1168,12 @@ inline int fast_extra_ring_pack_from_masks(const FastState& s,
     uint8_t adj[8] = {};
     auto add_bipartite = [&](uint8_t m1, uint8_t m2) {
         for (uint8_t a_it = m1; a_it; a_it &= static_cast<uint8_t>(a_it - 1u)) {
-            const int a = __builtin_ctz(static_cast<unsigned>(a_it));
+            const int a = bit_ctz(static_cast<unsigned>(a_it));
             const uint8_t partners = static_cast<uint8_t>(m2 & ~(1u << a));
             if (partners) {
                 adj[a] |= partners;
                 for (uint8_t b_it = partners; b_it; b_it &= static_cast<uint8_t>(b_it - 1u)) {
-                    const int b = __builtin_ctz(static_cast<unsigned>(b_it));
+                    const int b = bit_ctz(static_cast<unsigned>(b_it));
                     adj[b] |= static_cast<uint8_t>(1u << a);
                 }
             }
@@ -1106,7 +1196,7 @@ inline int fast_extra_ring_pack_from_masks(const FastState& s,
             uint8_t max_above[8][3] = {};
             uint8_t max_above_any[8] = {};
             for (uint8_t a_it = m1; a_it; a_it &= static_cast<uint8_t>(a_it - 1u)) {
-                const int a = __builtin_ctz(static_cast<unsigned>(a_it));
+                const int a = bit_ctz(static_cast<unsigned>(a_it));
                 const uint8_t l = s.len[a];
                 for (uint8_t i = 1; i < l; ++i) {
                     if (s.cols[a][i - 1] == dc && is_number(s.cols[a][i])) {
@@ -1121,7 +1211,7 @@ inline int fast_extra_ring_pack_from_masks(const FastState& s,
             uint8_t inv_below[8][3] = {};
             uint8_t inv_below_any[8] = {};
             for (uint8_t b_it = m2; b_it; b_it &= static_cast<uint8_t>(b_it - 1u)) {
-                const int b = __builtin_ctz(static_cast<unsigned>(b_it));
+                const int b = bit_ctz(static_cast<unsigned>(b_it));
                 const uint8_t l = s.len[b];
                 for (uint8_t i = 1; i < l; ++i) {
                     if (s.cols[b][i] == dc && is_number(s.cols[b][i - 1])) {
@@ -1134,14 +1224,14 @@ inline int fast_extra_ring_pack_from_masks(const FastState& s,
                 }
             }
             for (uint8_t a_it = m1; a_it; a_it &= static_cast<uint8_t>(a_it - 1u)) {
-                const int a = __builtin_ctz(static_cast<unsigned>(a_it));
+                const int a = bit_ctz(static_cast<unsigned>(a_it));
                 const uint8_t ma_any = max_above_any[a];
                 const uint8_t ma0 = max_above[a][0];
                 const uint8_t ma1 = max_above[a][1];
                 const uint8_t ma2 = max_above[a][2];
                 for (uint8_t b_it = static_cast<uint8_t>(m2 & ~(1u << a)); b_it;
                      b_it &= static_cast<uint8_t>(b_it - 1u)) {
-                    const int b = __builtin_ctz(static_cast<unsigned>(b_it));
+                    const int b = bit_ctz(static_cast<unsigned>(b_it));
                     if (adj[a] & (1u << b)) continue;
                     if ((ma_any > 2 && ma_any + inv_below_any[b] > 10) ||
                         (ma0 + inv_below[b][0] > 10) ||
@@ -1162,7 +1252,7 @@ inline int fast_extra_ring_pack_from_masks(const FastState& s,
 
     if (!has_low_cw && !has_low_ccw && !has_dd_cw && !has_dd_ccw) {
         if (!active_mask) return 0;
-        if (__builtin_popcount(static_cast<unsigned>(active_mask)) <= 3) return 1;
+        if (bit_popcount(static_cast<unsigned>(active_mask)) <= 3) return 1;
         return fast_max_matching_8(active_mask, adj);
     }
 
@@ -1171,16 +1261,16 @@ inline int fast_extra_ring_pack_from_masks(const FastState& s,
     uint8_t tri_union = 0;
     auto add_triples = [&](uint8_t m0, uint8_t m1, uint8_t m2) {
         for (uint8_t a_it = m0; a_it; a_it &= static_cast<uint8_t>(a_it - 1u)) {
-            const int a = __builtin_ctz(static_cast<unsigned>(a_it));
+            const int a = bit_ctz(static_cast<unsigned>(a_it));
             const uint8_t abit = static_cast<uint8_t>(1u << a);
             for (uint8_t b_it = static_cast<uint8_t>(m1 & ~abit); b_it;
                  b_it &= static_cast<uint8_t>(b_it - 1u)) {
-                const int b = __builtin_ctz(static_cast<unsigned>(b_it));
+                const int b = bit_ctz(static_cast<unsigned>(b_it));
                 const uint8_t bbit = static_cast<uint8_t>(1u << b);
                 const uint8_t ab = static_cast<uint8_t>(abit | bbit);
                 for (uint8_t c_it = static_cast<uint8_t>(m2 & ~ab); c_it;
                      c_it &= static_cast<uint8_t>(c_it - 1u)) {
-                    const int c = __builtin_ctz(static_cast<unsigned>(c_it));
+                    const int c = bit_ctz(static_cast<unsigned>(c_it));
                     const uint8_t cbit = static_cast<uint8_t>(1u << c);
                     if ((adj[a] & (bbit | cbit)) || (adj[b] & cbit)) continue;
                     const uint8_t tm = static_cast<uint8_t>(ab | cbit);
@@ -1204,20 +1294,20 @@ inline int fast_extra_ring_pack_from_masks(const FastState& s,
     const uint8_t full_mask = static_cast<uint8_t>(active_mask | tri_union);
     if (!full_mask) return 0;
     if (n_tris == 0) {
-        if (__builtin_popcount(static_cast<unsigned>(active_mask)) <= 3) return 1;
+        if (bit_popcount(static_cast<unsigned>(active_mask)) <= 3) return 1;
         return fast_max_matching_8(active_mask, adj);
     }
     return fast_max_ring_pack_8(full_mask, adj, tris, n_tris);
 }
 
-inline int fast_extra_ring_pack_bound(const FastState& s, uint8_t uncharged_mask) {
+SHENZHEN_HD inline int fast_extra_ring_pack_bound(const FastState& s, uint8_t uncharged_mask) {
     uint8_t low_mask[3][3] = {};
     uint8_t dd_mask[3][3] = {};
     uint8_t num_over_d[3] = {};
     uint8_t drag_over_d[3] = {};
 
     for (uint8_t m = uncharged_mask; m; m &= static_cast<uint8_t>(m - 1u)) {
-        const int c = __builtin_ctz(static_cast<unsigned>(m));
+        const int c = bit_ctz(static_cast<unsigned>(m));
         const uint8_t bit = static_cast<uint8_t>(1u << c);
         const uint8_t l = s.len[c];
         for (uint8_t i = 1; i < l; ++i) {
@@ -1250,7 +1340,7 @@ inline int fast_extra_ring_pack_bound(const FastState& s, uint8_t uncharged_mask
 //   - fastLowerBound_with_fallback_consistent & fastLowerBound_with_fallback_admissible:
 //     max(maxRingPackBound(s), base(s) + static_no_reducing_move(s)).
 // If `base >= cutoff`, returns `base` immediately (caller already prunes at `>= cutoff`).
-inline int fast_lower_bound(const FastState& s, int cutoff = 1000) {
+SHENZHEN_HD inline int fast_lower_bound(const FastState& s, int cutoff = 1000) {
     int total = 0;
     uint8_t dragon_present = 0;
     uint8_t exposed_words[3] = {0, 0, 0};
@@ -1342,7 +1432,7 @@ inline int fast_lower_bound(const FastState& s, int cutoff = 1000) {
 
     if (!has_cards) return 0;
 
-    total += __builtin_popcount(static_cast<unsigned>(dragon_present));
+    total += bit_popcount(static_cast<unsigned>(dragon_present));
     if (total >= cutoff) return total;
 
     // Exact column-disjoint ring packing over uncharged columns (certified consistent in Lean).
@@ -1407,14 +1497,22 @@ inline int fast_lower_bound(const FastState& s, int cutoff = 1000) {
     return total;
 }
 
-inline uint64_t wy_mix(uint64_t a, uint64_t b) {
+SHENZHEN_HD inline uint64_t wy_mix(uint64_t a, uint64_t b) {
+#ifdef __CUDA_ARCH__
+    return (a * b) ^ __umul64hi(a, b);
+#elif defined(_MSC_VER)
+    unsigned __int64 high;
+    const auto low = _umul128(a, b, &high);
+    return low ^ high;
+#else
     __uint128_t r = static_cast<__uint128_t>(a) * static_cast<__uint128_t>(b);
     return static_cast<uint64_t>(r) ^ static_cast<uint64_t>(r >> 64);
+#endif
 }
 
 // Independent 128-bit hash of a single column. Empty column maps to (0, 0).
 // Columns are stored inside uint8_t[40], so 8-byte masked loads for len <= 8 are always in-bounds.
-inline Hash128 fast_col_hash(const uint8_t* col, uint8_t l) {
+SHENZHEN_HD inline Hash128 fast_col_hash(const uint8_t* col, uint8_t l) {
     if (l == 0) return {0, 0};
     constexpr uint64_t K1 = 0xa0761d6478bd642full;
     constexpr uint64_t K2 = 0xe7037ed1a0b428dbull;
@@ -1449,7 +1547,7 @@ inline Hash128 fast_col_hash(const uint8_t* col, uint8_t l) {
     return {wy_mix(a, b ^ K3), wy_mix(b, a ^ K4)};
 }
 
-inline Hash128 fast_canonical_hash_from_sums(uint64_t sum1, uint64_t sum2, const uint8_t free_cells[3]) {
+SHENZHEN_HD inline Hash128 fast_canonical_hash_from_sums(uint64_t sum1, uint64_t sum2, const uint8_t free_cells[3]) {
     uint8_t f0 = free_cells[0], f1 = free_cells[1], f2 = free_cells[2];
     if (f0 > f1) { uint8_t t = f0; f0 = f1; f1 = t; }
     if (f1 > f2) { uint8_t t = f1; f1 = f2; f2 = t; }
@@ -1468,7 +1566,7 @@ inline Hash128 fast_canonical_hash_from_sums(uint64_t sum1, uint64_t sum2, const
 // Permutation-invariant 128-bit multiset hash: commutative sum mod 2^64 over all 8 column
 // hashes (preserving identical-column multiplicities without sorting or memcmp) combined
 // with sorted free cells.
-inline Hash128 fast_canonical_hash(const FastState& s) {
+SHENZHEN_HD inline Hash128 fast_canonical_hash(const FastState& s) {
     uint64_t sum1 = 0, sum2 = 0;
     for (int c = 0; c < 8; ++c) {
         const Hash128 ch = fast_col_hash(s.cols[c], s.len[c]);
@@ -1487,11 +1585,11 @@ struct ColLBInfo {
     uint8_t top_card;
 };
 
-static inline uint32_t ring_pair_bit(uint8_t a, uint8_t b) {
+static SHENZHEN_HD inline uint32_t ring_pair_bit(uint8_t a, uint8_t b) {
     return 1u << (static_cast<unsigned>(a) * 2u + (b > a ? static_cast<unsigned>(b - 1u) : static_cast<unsigned>(b)));
 }
 
-inline ColLBInfo fast_eval_col_lb(const uint8_t* col, uint8_t l, int floor_limit) {
+SHENZHEN_HD inline ColLBInfo fast_eval_col_lb(const uint8_t* col, uint8_t l, int floor_limit) {
     if (l == 0) return {0, 0, 0, 0, 0, 0};
     int col_runs = 0;
     int lowest_suit[3] = {10, 10, 10};
@@ -1562,7 +1660,7 @@ struct ParentCache {
     int limit;
 };
 
-inline Hash128 fast_prepare_parent_hash(const FastState& s, ParentCache& pc) {
+SHENZHEN_HD inline Hash128 fast_prepare_parent_hash(const FastState& s, ParentCache& pc) {
     uint64_t sum1 = 0, sum2 = 0;
     for (int c = 0; c < 8; ++c) {
         const Hash128 ch = fast_col_hash(s.cols[c], s.len[c]);
@@ -1575,7 +1673,7 @@ inline Hash128 fast_prepare_parent_hash(const FastState& s, ParentCache& pc) {
     return fast_canonical_hash_from_sums(sum1, sum2, s.free);
 }
 
-inline void fast_prepare_parent_lb(const FastState& s, ParentCache& pc) {
+SHENZHEN_HD inline void fast_prepare_parent_lb(const FastState& s, ParentCache& pc) {
     const int floor_limit = s.live ? 2 : 0;
     pc.total_runs = 0;
     pc.uncharged_ge2_mask = 0;
@@ -1605,7 +1703,7 @@ inline void fast_prepare_parent_lb(const FastState& s, ParentCache& pc) {
     pc.limit = m > floor_limit ? m : floor_limit;
 }
 
-inline int fast_extra_ring_pack_bound_cached(const FastState& s, uint8_t uncharged_mask,
+SHENZHEN_HD inline int fast_extra_ring_pack_bound_cached(const FastState& s, uint8_t uncharged_mask,
                                              const ColLBInfo col_lb[8]) {
     uint8_t low_mask[3][3] = {};
     uint8_t dd_mask[3][3] = {};
@@ -1614,7 +1712,7 @@ inline int fast_extra_ring_pack_bound_cached(const FastState& s, uint8_t uncharg
     uint32_t any_bits = 0;
 
     for (uint8_t m = uncharged_mask; m; m &= static_cast<uint8_t>(m - 1u)) {
-        const int c = __builtin_ctz(static_cast<unsigned>(m));
+        const int c = bit_ctz(static_cast<unsigned>(m));
         const uint32_t rb = col_lb[c].ring_bits;
         if (!rb) continue;
         any_bits |= rb;
@@ -1659,7 +1757,7 @@ struct ChildLBState {
 
 // Stage A of incremental lower bound: computes exact baseLowerBound(child) = D(child) + R(child)
 // by re-evaluating ONLY columns in `dirty_cols` (typically 1..2 columns).
-inline int fast_base_lower_bound_inc(const FastState& s, const ParentCache& pc,
+SHENZHEN_HD inline int fast_base_lower_bound_inc(const FastState& s, const ParentCache& pc,
                                      uint8_t dirty_cols, ChildLBState& out) {
     const int floor_limit = s.live ? 2 : 0;
     int total = pc.total_runs;
@@ -1696,7 +1794,7 @@ inline int fast_base_lower_bound_inc(const FastState& s, const ParentCache& pc,
         }
     }
 
-    total += __builtin_popcount(static_cast<unsigned>(dragon_present));
+    total += bit_popcount(static_cast<unsigned>(dragon_present));
     out.base = total;
     out.uncharged_ge2_mask = uncharged_ge2_mask;
     return total;
@@ -1704,7 +1802,7 @@ inline int fast_base_lower_bound_inc(const FastState& s, const ParentCache& pc,
 
 // Stage B of incremental lower bound (called ONLY on non-duplicate admitted children):
 // adds cached exact ring packing or static +1 fallback, returning exact fast_lower_bound(child).
-inline int fast_finish_lower_bound_inc(const FastState& s, const ChildLBState& clb,
+SHENZHEN_HD inline int fast_finish_lower_bound_inc(const FastState& s, const ChildLBState& clb,
                                        const uint16_t suit_mask[3]) {
     int total = clb.base;
     if (clb.uncharged_ge2_mask & static_cast<uint8_t>(clb.uncharged_ge2_mask - 1u)) {
@@ -1778,7 +1876,7 @@ inline int fast_finish_lower_bound_inc(const FastState& s, const ChildLBState& c
 }
 
 // Convenience wrapper matching previous single-call signature.
-inline int fast_lower_bound_inc(const FastState& s, const ParentCache& pc,
+SHENZHEN_HD inline int fast_lower_bound_inc(const FastState& s, const ParentCache& pc,
                                 const uint16_t suit_mask[3], uint8_t dirty_cols, int cutoff) {
     ChildLBState clb;
     const int base = fast_base_lower_bound_inc(s, pc, dirty_cols, clb);
@@ -1786,11 +1884,11 @@ inline int fast_lower_bound_inc(const FastState& s, const ParentCache& pc,
     return fast_finish_lower_bound_inc(s, clb, suit_mask);
 }
 
-inline Hash128 fast_canonical_hash_inc(const FastState& child, const ParentCache& pc, uint8_t dirty_cols) {
+SHENZHEN_HD inline Hash128 fast_canonical_hash_inc(const FastState& child, const ParentCache& pc, uint8_t dirty_cols) {
     uint64_t sum1 = pc.sum1;
     uint64_t sum2 = pc.sum2;
     for (uint8_t dm = dirty_cols; dm; dm &= static_cast<uint8_t>(dm - 1u)) {
-        const int c = __builtin_ctz(static_cast<unsigned>(dm));
+        const int c = bit_ctz(static_cast<unsigned>(dm));
         const Hash128 nh = fast_col_hash(child.cols[c], child.len[c]);
         sum1 += nh.h1 - pc.col_hash[c].h1;
         sum2 += nh.h2 - pc.col_hash[c].h2;
@@ -1799,7 +1897,7 @@ inline Hash128 fast_canonical_hash_inc(const FastState& child, const ParentCache
 }
 
 // Fast POD version of the Stage-1 ordering heuristic (mirrors solver.cpp::heuristic).
-inline int fast_first_heuristic(const FastState& s) {
+SHENZHEN_HD inline int fast_first_heuristic(const FastState& s) {
     int h = 0;
     uint8_t exposed_words[3] = {0, 0, 0};
     int min_value = 10;
@@ -1876,3 +1974,11 @@ inline int fast_first_heuristic(const FastState& s) {
 }
 
 } // namespace fast_solver
+
+#ifdef __CUDA_ARCH__
+#undef CARD_SUIT
+#undef CARD_RANK
+#undef CARD_RANK_BIT
+#undef CAN_STACK_ON_MASK
+#endif
+#undef SHENZHEN_HD

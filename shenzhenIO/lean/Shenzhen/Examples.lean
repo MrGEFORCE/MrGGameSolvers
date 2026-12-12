@@ -2,6 +2,7 @@ import Shenzhen.GraphSearchTT
 import Shenzhen.DeadlockBound
 import Shenzhen.SafeCollection
 import Shenzhen.ZeroBufferCheck
+import Shenzhen.ZeroBufferNative
 import Shenzhen.PartialOrder
 
 namespace Shenzhen
@@ -384,6 +385,19 @@ theorem reserved_dragon_refuted (n : Nat) : ¬ WinsIn reservedDragon n :=
 theorem home_opens_buffer : ZeroBuffer.blockedWithoutBuffer escapesByHome = false ∧
     WinsIn escapesByHome 1 := by
   exact ⟨by decide +kernel, CollectionReplay.winsIn_of_play escapesByHome [.toHomeCol 0] (by decide +kernel)⟩
+
+/-- Reserving the only empty slot as if it were locked makes this board
+    satisfy the zero-buffer certificate, but the real slot can be reused. -/
+def oneFreeSlot : State := frozen.setFree 0 .empty
+
+theorem one_buffer_cannot_be_treated_as_locked :
+    ZeroBuffer.blockedWithoutBuffer (oneFreeSlot.setFree 0 .locked) = true ∧ WinsIn oneFreeSlot 3 := by
+  exact ⟨by decide +kernel, CollectionReplay.winsIn_of_play oneFreeSlot
+    [.colToFree 0 0, .toHomeFree 0, .colToFree 4 0] (by decide +kernel)⟩
+
+theorem native_scan_examples : ZeroBuffer.Native.blocked frozen = true ∧
+    ZeroBuffer.Native.blocked reservedDragon = true ∧ ZeroBuffer.Native.blocked escapesByHome = false ∧
+    ZeroBuffer.Native.blocked oneFreeSlot = false := by decide +kernel
 
 end ZeroBufferExamples
 

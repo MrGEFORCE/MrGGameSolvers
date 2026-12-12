@@ -31,6 +31,11 @@
 #include <mutex>
 #include <optional>
 #include <thread>
+#ifdef _MSC_VER
+#include <intrin.h>
+#endif
+
+#include "cuda/hybrid_loader.inc" // Load the companion only when requested.
 
 namespace {
 
@@ -578,6 +583,12 @@ struct ProcessMemory {
     uint64_t committed = 0;
     uint64_t peak_committed = 0;
     uint64_t peak_working_set = 0;
+    uint64_t working_set = 0;
+
+    uint64_t host_committed() const {
+        const auto device_commit = cuda_wddm_commit_bytes();
+        return committed > device_commit ? committed - device_commit : working_set;
+    }
 };
 
 ProcessMemory process_memory() {
@@ -588,17 +599,27 @@ ProcessMemory process_memory() {
                               reinterpret_cast<PROCESS_MEMORY_COUNTERS*>(&memory), sizeof(memory))) {
         throw runtime_error("Could not read solver memory usage.");
     }
-    return {memory.PrivateUsage, memory.PeakPagefileUsage, memory.PeakWorkingSetSize};
+    return {memory.PrivateUsage, memory.PeakPagefileUsage, memory.PeakWorkingSetSize, memory.WorkingSetSize};
 #else
     return {};
 #endif
 }
+
+struct PhaseMemory {
+    atomic<uint64_t> peak{0};
+
+    void observe(uint64_t bytes) {
+        auto previous = peak.load(memory_order_relaxed);
+        while (bytes > previous && !peak.compare_exchange_weak(previous, bytes, memory_order_relaxed)) {}
+    }
+};
 
 struct SearchControl {
     Clock::time_point deadline;
     ShenzhenCancel cancel;
     void* context;
     uint64_t memory_budget;
+    PhaseMemory* phase_memory = nullptr;
 
     int interrupt(bool check_cancel = true) const {
         if (check_cancel && cancel && cancel(context)) return SHENZHEN_CANCELLED;
@@ -606,7 +627,19 @@ struct SearchControl {
     }
 
     bool memory_exceeded() const {
-        return memory_budget && process_memory().committed >= memory_budget;
+        if (!memory_budget && !phase_memory) return false;
+        const auto bytes = process_memory().host_committed();
+        if (phase_memory) phase_memory->observe(bytes);
+        return memory_budget && bytes >= memory_budget;
+    }
+
+    void sample_memory() const noexcept {
+        if (!phase_memory) return;
+        try {
+            phase_memory->observe(process_memory().host_committed());
+        } catch (...) {
+            // Sampling also runs from the companion's C callback.
+        }
     }
 };
 
@@ -649,9 +682,13 @@ struct SolutionTrace {
     vector<ShenzhenFoundSolution> solutions;
 };
 
-ShenzhenFoundSolution measure_solution(Clock::time_point start, uint64_t hash_entries, size_t steps) {
+ShenzhenFoundSolution measure_solution(Clock::time_point start, uint64_t hash_entries, size_t steps,
+                                      PhaseMemory* phase_memory = nullptr) {
     const auto elapsed = chrono::duration<double, milli>(Clock::now() - start).count();
-    return {hash_entries, process_memory().peak_committed, elapsed, static_cast<uint32_t>(steps)};
+    const auto memory = process_memory();
+    if (phase_memory) phase_memory->observe(memory.host_committed());
+    return {hash_entries, phase_memory ? phase_memory->peak.load(memory_order_relaxed) : memory.peak_committed,
+            elapsed, static_cast<uint32_t>(steps)};
 }
 
 #include "compact_search.inc"
@@ -739,15 +776,58 @@ extern "C" int SHENZHEN_CALL shenzhen_solve_with_trace(
     void* context, ShenzhenResult* result, ShenzhenMetrics* metrics,
     ShenzhenPlanMetrics* plan_metrics, ShenzhenSearchDetails* details,
     uint64_t* refinement_hash_entries, ShenzhenSearchTrace* trace) {
+    return shenzhen_solve_with_options(board, timeout_ms, cancel, context, nullptr, result, metrics,
+                                      plan_metrics, details, refinement_hash_entries, trace, nullptr);
+}
+
+extern "C" int SHENZHEN_CALL shenzhen_cuda_probe(ShenzhenCudaInfo* info) {
+    if (!info) return SHENZHEN_INVALID_INPUT;
+    *info = {};
+    try {
+        if (const auto probe = cuda_companion().probe) return probe(info);
+    } catch (...) {
+    }
+    strcpy(info->reason, "CUDA companion DLL unavailable.");
+    return SHENZHEN_SOLVED;
+}
+
+extern "C" int SHENZHEN_CALL shenzhen_cuda_warmup() {
+    try {
+        if (const auto warmup = cuda_companion().warmup) return warmup();
+    } catch (...) {
+    }
+    return SHENZHEN_CUDA_FALLBACK;
+}
+
+extern "C" void SHENZHEN_CALL shenzhen_cuda_shutdown() {
+    try {
+        if (const auto shutdown = cuda_companion().shutdown) shutdown();
+    } catch (...) {
+    }
+}
+
+extern "C" int SHENZHEN_CALL shenzhen_solve_with_options(
+    const char* board, uint32_t timeout_ms, ShenzhenCancel cancel, void* context,
+    const ShenzhenSolveOptions* options, ShenzhenResult* result, ShenzhenMetrics* metrics,
+    ShenzhenPlanMetrics* plan_metrics, ShenzhenSearchDetails* details,
+    uint64_t* refinement_hash_entries, ShenzhenSearchTrace* trace, ShenzhenHybridStats* hybrid_stats) {
     if (metrics) *metrics = {};
     if (plan_metrics) *plan_metrics = {-1, -1, 0};
     if (details) *details = {};
     if (refinement_hash_entries) *refinement_hash_entries = 0;
     if (trace) *trace = {};
+    if (hybrid_stats) *hybrid_stats = {};
     if (!result) return SHENZHEN_INVALID_INPUT;
     *result = {};
     if (!board) return set_result(SHENZHEN_INVALID_INPUT, "Missing board text.", *result);
+    if (options && (options->struct_size != sizeof(*options) ||
+                    options->backend > SHENZHEN_BACKEND_CUDA_HYBRID ||
+                    options->memory_preset > SHENZHEN_MEM_LOW)) {
+        return set_result(SHENZHEN_INVALID_INPUT, "Invalid solve options.", *result);
+    }
 
+    PhaseMemory first_memory, refinement_memory;
+    optional<Clock::time_point> search_started;
     try {
         istringstream input(board);
         State state = read_input(input);
@@ -759,14 +839,15 @@ extern "C" int SHENZHEN_CALL shenzhen_solve_with_trace(
         if (metrics) metrics->memory_budget_bytes = budget;
         const int cores = solver_worker_count();
         const auto start = Clock::now();
+        search_started = start;
         SearchControl control{timeout_ms ? start + chrono::milliseconds(timeout_ms)
-                                         : Clock::time_point::max(), cancel, context, budget};
+                                         : Clock::time_point::max(), cancel, context, budget, &first_memory};
         ShenzhenFoundSolution first_solution{};
         auto solution = fast_solver::fast_first_search(
             state, cores, start, control, first_solution_parallel_switch_ms, &first_solution);
         const auto first_end = Clock::now();
         ShenzhenSearchDetails phases{};
-        if (details || trace) phases.first_peak_memory_bytes = process_memory().peak_committed;
+        phases.first_peak_memory_bytes = first_memory.peak.load(memory_order_relaxed);
         SolutionTrace timeline{start, solution.hash_entries, {}};
         if (trace && solution.status == SHENZHEN_NO_SOLUTION) trace->exhausted_phase = SHENZHEN_EXHAUSTED_FIRST;
         if (solution.status == SHENZHEN_SOLVED) {
@@ -774,13 +855,19 @@ extern "C" int SHENZHEN_CALL shenzhen_solve_with_trace(
             if (trace) timeline.solutions.push_back(first_solution);
             if (first_end < control.deadline) {
                 const auto first_steps = solution.path.size();
+                const uint32_t cap_ms = options ? options->refinement_cap_ms : 0;
+                auto refinement_deadline = control.deadline;
+                if (cap_ms != UINT32_MAX) {
+                    const auto cap = cap_ms ? chrono::milliseconds(cap_ms) : production_refinement_cap;
+                    refinement_deadline = min(refinement_deadline, first_end + cap);
+                }
                 const SearchControl refinement{
-                    min(control.deadline, first_end + production_refinement_cap), cancel, context, budget
+                    refinement_deadline, cancel, context, budget, &refinement_memory
                 };
                 try {
                     const int refinement_status = fast_solver::fast_prove_optimal(
                         state, cores, refinement, solution.path, phases, refinement_hash_entries,
-                        trace ? &timeline : nullptr);
+                        trace ? &timeline : nullptr, nullptr, options, hybrid_stats);
                     if (refinement_status == SHENZHEN_CANCELLED) {
                         solution.status = SHENZHEN_CANCELLED;
                     } else if (trace && refinement_status == SHENZHEN_SOLVED) {
@@ -791,7 +878,7 @@ extern "C" int SHENZHEN_CALL shenzhen_solve_with_trace(
                 }
                 progress.saved_moves = static_cast<uint32_t>(first_steps - solution.path.size());
                 progress.refinement_ms = chrono::duration<double, milli>(Clock::now() - first_end).count();
-                if (details) phases.refinement_peak_memory_bytes = process_memory().peak_committed;
+                phases.refinement_peak_memory_bytes = refinement_memory.peak.load(memory_order_relaxed);
             }
             if (plan_metrics) *plan_metrics = progress;
         }
@@ -799,8 +886,7 @@ extern "C" int SHENZHEN_CALL shenzhen_solve_with_trace(
         result->elapsed_ms = chrono::duration<double, milli>(Clock::now() - start).count();
         if (details) *details = phases;
         if (metrics) {
-            const auto peak = details ? max(phases.first_peak_memory_bytes, phases.refinement_peak_memory_bytes)
-                                      : process_memory().peak_committed;
+            const auto peak = max(phases.first_peak_memory_bytes, phases.refinement_peak_memory_bytes);
             *metrics = {solution.hash_entries, peak, budget,
                         solution.work.max_depth, static_cast<uint32_t>(solution.workers)};
         }
@@ -828,13 +914,8 @@ extern "C" int SHENZHEN_CALL shenzhen_solve_with_trace(
         if (status == SHENZHEN_CANCELLED) return set_result(status, "CANCELLED\n", *result);
         return set_result(status, "NO_SOLUTION\n", *result);
     } catch (const bad_alloc&) {
-        if (metrics) {
-            try {
-                metrics->peak_memory_bytes = process_memory().peak_committed;
-            } catch (const exception&) {
-                // The allocation failure status takes precedence over diagnostics.
-            }
-        }
+        if (search_started) result->elapsed_ms = chrono::duration<double, milli>(Clock::now() - *search_started).count();
+        if (metrics) metrics->peak_memory_bytes = max(first_memory.peak.load(), refinement_memory.peak.load());
         return set_result(SHENZHEN_MEMORY_LIMIT, "MEMORY_LIMIT\n", *result);
     } catch (const invalid_argument& error) {
         return set_result(SHENZHEN_INVALID_INPUT, error.what(), *result);

@@ -2,7 +2,7 @@ import Shenzhen.ZeroBufferCheck
 
 namespace Shenzhen.ZeroBuffer
 
-private theorem fold_max_le (xs : List Nat) (test : Nat → Bool) (seed : Nat) :
+theorem fold_max_le (xs : List Nat) (test : Nat → Bool) (seed : Nat) :
     let best := xs.foldl (fun best n => if test n then max best n else best) seed
     seed ≤ best ∧ ∀ n ∈ xs, test n = true → n ≤ best := by
   induction xs generalizing seed with
@@ -18,7 +18,7 @@ private theorem fold_max_le (xs : List Nat) (test : Nat → Bool) (seed : Nat) :
     · exact Nat.le_trans (by simpa [next, yes] using Nat.le_max_right seed k) after
     · exact rest k later yes
 
-private theorem fold_max_origin (xs : List Nat) (test : Nat → Bool) (seed : Nat) :
+theorem fold_max_origin (xs : List Nat) (test : Nat → Bool) (seed : Nat) :
     let best := xs.foldl (fun best n => if test n then max best n else best) seed
     best = seed ∨ (best ∈ xs ∧ test best = true) := by
   induction xs generalizing seed with

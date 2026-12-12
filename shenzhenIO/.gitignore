@@ -1,4 +1,5 @@
 /.local-data/
+/cmp/
 /.venv/
 /logs/
 /stats.sqlite3*

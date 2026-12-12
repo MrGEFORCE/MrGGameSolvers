@@ -5,12 +5,45 @@ set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 find_package(Threads REQUIRED)
 
+option(ENABLE_CUDA "Build the CUDA batch prover and optional solver companion" OFF)
+if(ENABLE_CUDA)
+    # CUDA 12.8 supports the Blackwell RTX 5060 Ti (sm_120).
+    set(CMAKE_CUDA_ARCHITECTURES 120 CACHE STRING "CUDA architectures for the batch prover")
+    enable_language(CUDA)
+    find_package(CUDAToolkit REQUIRED)
+    add_executable(cuda_batch_prover cuda/cuda_batch_prover.cu)
+    set_target_properties(cuda_batch_prover PROPERTIES CUDA_STANDARD 17 CUDA_STANDARD_REQUIRED ON)
+    target_compile_definitions(cuda_batch_prover PRIVATE SHENZHEN_SOLVER_EXPORTS)
+    target_compile_options(cuda_batch_prover PRIVATE $<$<COMPILE_LANGUAGE:CUDA>:--expt-relaxed-constexpr>)
+    target_link_libraries(cuda_batch_prover PRIVATE CUDA::cudart Threads::Threads)
+    add_library(shenzhen_cuda_prover SHARED cuda/single_prover.cu)
+    set_target_properties(shenzhen_cuda_prover PROPERTIES PREFIX "" CUDA_STANDARD 17
+        CUDA_STANDARD_REQUIRED ON CUDA_RUNTIME_LIBRARY Static)
+    target_compile_options(shenzhen_cuda_prover PRIVATE $<$<COMPILE_LANGUAGE:CUDA>:--expt-relaxed-constexpr>)
+    target_link_libraries(shenzhen_cuda_prover PRIVATE CUDA::cudart_static Threads::Threads)
+    if(WIN32)
+        add_custom_target(deploy_cuda_companion
+            COMMAND ${CMAKE_COMMAND} -E make_directory "${CMAKE_CURRENT_SOURCE_DIR}/build"
+            COMMAND ${CMAKE_COMMAND} -E copy_if_different
+                $<TARGET_FILE:shenzhen_cuda_prover> "${CMAKE_CURRENT_SOURCE_DIR}/build/"
+            DEPENDS shenzhen_cuda_prover
+            VERBATIM)
+    endif()
+    if(WIN32)
+        target_compile_options(cuda_batch_prover PRIVATE $<$<COMPILE_LANGUAGE:CUDA>:-Xcompiler=/utf-8>)
+        target_link_libraries(cuda_batch_prover PRIVATE psapi)
+    endif()
+endif()
+
 add_library(shenzhen_solver SHARED solver.cpp)
 target_link_libraries(shenzhen_solver PRIVATE Threads::Threads)
 if(WIN32)
     target_link_libraries(shenzhen_solver PRIVATE psapi)
 endif()
 target_compile_definitions(shenzhen_solver PRIVATE SHENZHEN_SOLVER_EXPORTS)
+if(MSVC)
+    target_compile_options(shenzhen_solver PRIVATE /utf-8)
+endif()
 set_target_properties(shenzhen_solver PROPERTIES PREFIX "")
 add_executable(cppSolver main.cpp)
 target_link_libraries(cppSolver PRIVATE shenzhen_solver)
