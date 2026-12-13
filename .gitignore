@@ -6,3 +6,17 @@ __pycache__/
 
 # 第三方参考图，不入库
 docs/images/reference/
+
+# Tametsi 本机参考仓库、游戏数据、截图与运行产物
+/tametsi/cmp/
+/tametsi/**/.local-data/
+/tametsi/**/.cache/
+/tametsi/**/.pytest_cache/
+/tametsi/**/output/
+/tametsi/**/*.log
+/tametsi/**/*.class
+/tametsi/**/*.puz
+/tametsi/*.png
+/tametsi/*.jpg
+/tametsi/*.jpeg
+/tametsi/*.webp
