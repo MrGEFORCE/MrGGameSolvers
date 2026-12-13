@@ -21,17 +21,18 @@ from PySide6.QtWidgets import (
     QCheckBox,
     QComboBox,
     QCompleter,
+    QDialog,
+    QDialogButtonBox,
     QFileDialog,
     QFormLayout,
     QGroupBox,
     QInputDialog,
     QLabel,
-    QListWidget,
-    QListWidgetItem,
     QMainWindow,
     QMessageBox,
     QPlainTextEdit,
     QPushButton,
+    QSpinBox,
     QSplitter,
     QStackedWidget,
     QTabWidget,
@@ -45,14 +46,23 @@ from PySide6.QtWidgets import (
 from ..live.binding import make_title_probe
 from ..live.catalog import LayoutCatalog, LayoutEntry, LayoutLookupError
 from ..live.evidence import observation_from_json, verify_with_puzzle
+from ..live.explain import recorded_view
+from ..solver import Action, ActionKind
 from ..live.install import game_font
 from ..live.identity import IDENTITY_CODES
 from ..live.presets import ensure_presets
 from ..live.titlematch import scan_title
-from ..live.window import capture_client
+from ..live.window import capture_client, close_region_grabber
 from ..solver.offline import topology_from_puzzle
 from . import APP_NAME
-from .advance import Advance, next_level
+from .advance import (
+    COLS,
+    Advance,
+    AdvanceState,
+    ExtraAdvance,
+    extra_cell,
+    level_kind,
+)
 from .board import BoardScene, BoardView
 from .live import LiveError, LiveOptions, LiveSession
 from .model import (
@@ -92,6 +102,7 @@ class _EventBridge(QObject):
     """把 ``StepController`` 在后台线程发的事件搬到界面线程。"""
 
     event = Signal(object)
+    progress = Signal(str)
 
 
 class MainWindow(QMainWindow):
@@ -128,9 +139,11 @@ class MainWindow(QMainWindow):
         self._resume_check = False
         self._bridge = _EventBridge(self)
         self._bridge.event.connect(self._on_controller_event)
+        self._bridge.progress.connect(self._on_advance_progress)
         self._board_state = None
         self._continuous = False
-        self._advance: Advance | None = None
+        self._advance: Advance | ExtraAdvance | None = None
+        self._advance_state = AdvanceState()
         self._hotkey_hwnd = None
         self._full_highlight = Highlight()
         self.raise_errors = False
@@ -142,8 +155,6 @@ class MainWindow(QMainWindow):
         self._frame_page: QWidget | None = None
         self._frame_label: QLabel | None = None
         self._frame_caption: QLabel | None = None
-        self._candidate_entries: dict[str, LayoutEntry] = {}
-        self._title_scan_token: tuple | None = None
         self.last_error: str | None = None
 
         self._build_ui()
@@ -191,14 +202,13 @@ class MainWindow(QMainWindow):
         self.act_prepare.triggered.connect(self.prepare_live)
         self.act_step = QAction("执行一步", self)
         self.act_step.triggered.connect(self.execute_live)
-        self.act_auto = QAction("自动运行", self)
-        self.act_auto.triggered.connect(self.start_auto)
-        self.act_continuous = QAction("连续推进 F9", self)
+        self.act_step.setToolTip("仅执行预览中选定的第一个动作，其他红绿标记为同轮候选。")
+        self.act_continuous = QAction("自动 F9", self)
         self.act_continuous.triggered.connect(self.toggle_continuous)
-        self.act_pause = QAction("暂停", self)
-        self.act_pause.triggered.connect(self.pause_live)
-        self.act_stop = QAction("停止", self)
-        self.act_stop.triggered.connect(self.stop_live)
+        self.act_continuous.setToolTip(
+            "F9 启停。主线 1–99 胜利后进入下一关；主线 100 胜利后返回选关并进入 Extra 首格；"
+            "Extra 按 10 行 × 6 列连续推进，最后一格胜利后停止。"
+        )
         self.act_prev = QAction("上一动作", self)
         self.act_prev.triggered.connect(lambda: self.step_action(-1))
         self.act_next = QAction("下一动作", self)
@@ -213,10 +223,7 @@ class MainWindow(QMainWindow):
             self.act_puzzle,
             self.act_prepare,
             self.act_step,
-            self.act_auto,
             self.act_continuous,
-            self.act_pause,
-            self.act_stop,
             self.act_prev,
             self.act_next,
             self.act_shot,
@@ -256,14 +263,10 @@ class MainWindow(QMainWindow):
         self.bind_button = QPushButton("绑定关卡")
         self.bind_button.clicked.connect(self.bind_selected_layout)
         level_layout.addWidget(self.bind_button)
-        self.title_status = QLabel("连接窗口后尝试识别画面标题")
+        self.title_status = QLabel("输入名称或编号后按回车绑定")
         self.title_status.setObjectName("hint")
         self.title_status.setWordWrap(True)
         level_layout.addWidget(self.title_status)
-        self.candidate_list = QListWidget()
-        self.candidate_list.setMaximumHeight(88)
-        self.candidate_list.itemDoubleClicked.connect(self._on_candidate_activated)
-        level_layout.addWidget(self.candidate_list)
         self.catalog_status = QLabel("尚未建立关卡目录")
         self.catalog_status.setObjectName("hint")
         self.catalog_status.setWordWrap(True)
@@ -301,11 +304,18 @@ class MainWindow(QMainWindow):
         self.evidence_tree.setWordWrap(True)
         self.evidence_tree.itemSelectionChanged.connect(self._on_evidence_selected)
         evidence_layout.addWidget(self.evidence_tree, 1)
+        self.evidence_detail = QPlainTextEdit()
+        self.evidence_detail.setReadOnly(True)
+        self.evidence_detail.setFixedHeight(76)
+        self.evidence_detail.hide()
+        evidence_layout.addWidget(self.evidence_detail)
         self.verify_label = QLabel("—")
         self.verify_label.setObjectName("hint")
         self.verify_label.setWordWrap(True)
         evidence_layout.addWidget(self.verify_label)
-        layout.addWidget(evidence_box, 3)
+        details = QSplitter(Qt.Orientation.Vertical)
+        details.setChildrenCollapsible(False)
+        details.addWidget(evidence_box)
 
         self.bottom_tabs = QTabWidget()
         self.history_tree = QTreeWidget()
@@ -317,7 +327,9 @@ class MainWindow(QMainWindow):
         self.log_view.setReadOnly(True)
         self.log_view.setMaximumBlockCount(4000)
         self.bottom_tabs.addTab(self.log_view, "日志")
-        layout.addWidget(self.bottom_tabs, 2)
+        details.addWidget(self.bottom_tabs)
+        details.setSizes([350, 140])
+        layout.addWidget(details, 1)
         return panel
 
     # -- 载入与渲染 ---------------------------------------------------
@@ -331,6 +343,7 @@ class MainWindow(QMainWindow):
         """
         self._cancel_advance()
         self._advance = None
+        self._advance_state.reset()
         self.auto_running = False
         self._resume_check = False
         session = self.live
@@ -354,7 +367,6 @@ class MainWindow(QMainWindow):
         self.victory_confirmed = False
         self.title_scan = None
         self.binding_report = None
-        self._candidate_entries = {}
         self.generation += 1
         self.evidence_cache.clear()
 
@@ -362,6 +374,7 @@ class MainWindow(QMainWindow):
         """换关或重新绑定：保留窗口连接，取消旧计划与未派发输入。"""
         self._cancel_advance()
         self._advance = None
+        self._advance_state.reset()
         self.auto_running = False
         self._resume_check = False
         session = self.live
@@ -521,7 +534,7 @@ class MainWindow(QMainWindow):
                     f"{row.key} 原始 {row.hud_text} / 绝对 {row.absolute}"
                     f" / 剩余 {row.remaining}（已证实雷 {row.flags}）"
                 )
-        self.counts_detail.setText("；".join(parts) if parts else "无颜色组计数")
+        self.counts_detail.setText("\n".join(parts) if parts else "无颜色组计数")
 
     # -- 历史回放 -----------------------------------------------------
 
@@ -742,12 +755,36 @@ class MainWindow(QMainWindow):
             self.select_action(self.current_action)
 
     def _on_tile_clicked(self, tile_id: str) -> None:
+        plan = self.live_plan
+        if (not self.auto_running and self.live is not None and plan
+                and plan.get("recorded") and self.current_action == plan.get("action_id")):
+            for candidate in plan.get("candidates") or ():
+                if candidate.get("tile_id") == tile_id:
+                    self._show_plan_evidence(plan, candidate)
+                    return
         self.statusBar().showMessage(f"格子 {tile_id}", 4000)
+
+    def _show_plan_evidence(self, plan: dict, candidate: dict) -> None:
+        """只切换浏览目标。执行始终使用原计划的 action_id。"""
+        summary = plan["observation"]
+        pending = plan["action"]
+        original = candidate == pending
+        self._render_evidence(recorded_view(
+            self.live.puzzle, observation_from_json(summary),
+            Action(ActionKind(candidate["kind"]), candidate["tile_id"]),
+            plan["recorded"], action_id=plan["action_id"] if original else None,
+            proof_id=plan.get("snapshot_id"), hud=summary.get("hud_counts"),
+        ))
+        target = f"{action_label(pending['kind'])} {pending['tile_id']}"
+        if not original:
+            self.evidence_title.setText(f"{self.evidence_title.text()} · 待执行 {target}")
+        self.statusBar().showMessage(f"点击红绿格可查看依据 · 执行一步将{target}")
 
     # -- 依据侧栏 -----------------------------------------------------
 
     def _render_evidence(self, evidence: dict | None) -> None:
         self.current_evidence = evidence
+        self.evidence_detail.hide()
         self.evidence_tree.clear()
         view = evidence_view(evidence, action_id=self.current_action)
         if evidence is None:
@@ -771,7 +808,9 @@ class MainWindow(QMainWindow):
             top.setExpanded(True)
         verification = view.verification
         if verification is None:
-            self.verify_label.setText("未做独立复证")
+            self.verify_label.setText(
+                "求解记录（未额外复证）" if view.mode == "recorded" else "未做独立复证"
+            )
         elif verification.get("ok"):
             checks = "；".join(verification.get("checks") or ()) or "通过"
             self.verify_label.setText(f"独立复证通过：{checks}")
@@ -784,6 +823,7 @@ class MainWindow(QMainWindow):
 
     def _on_evidence_selected(self) -> None:
         items = self.evidence_tree.selectedItems()
+        self.evidence_detail.hide()
         if not items:
             self._repaint()
             return
@@ -793,14 +833,25 @@ class MainWindow(QMainWindow):
             return
         ids = set(data.get("constraint_ids") or ())
         scope = set(data.get("tile_ids") or ())
+        if items[0].text(1):
+            self.evidence_detail.setPlainText(items[0].text(1))
+            self.evidence_detail.show()
+            # 详情展开后列表变矮，原本位于末行的选中项仍应可见。
+            self.evidence_tree.scrollToItem(items[0])
+        known = set()
         for record in (self.current_evidence or {}).get("constraints", ()):
             if record["id"] in ids:
                 scope.update(record.get("scope") or ())
+                known.update(record.get("known_safe") or ())
+                known.update(record.get("known_mines") or ())
         highlight = subset_highlight(
             evidence_view(self.current_evidence).highlight,
             constraint_ids=ids,
             tile_ids=scope,
         )
+        if (self.current_evidence or {}).get("mode") == "recorded":
+            highlight = replace(highlight, inference=frozenset(scope - known),
+                                premises=frozenset(known))
         # 选择条件时隐藏操作色，只看这一条依据。取消选择恢复整轮目标。
         self._repaint(replace(highlight, target=None, target_state=None, round_targets=(),
                               number_tiles=highlight.number_tiles if ids else (),
@@ -915,7 +966,7 @@ class MainWindow(QMainWindow):
         )
         self.statusBar().showMessage("已连接窗口；请选择关卡并点「绑定关卡」")
         self._update_actions()
-        self._start_title_scan()
+        self.title_status.setText("输入名称或编号后按回车绑定")
         if session.bound and session.binding is not None:
             self._apply_binding(session.binding)
         elif self.live_puzzle_path:
@@ -1046,34 +1097,19 @@ class MainWindow(QMainWindow):
             QMessageBox.StandardButton.No,
         )
         if answer != QMessageBox.StandardButton.Yes:
-            self.statusBar().showMessage("保留截图与标题候选，等待复核")
+            self.statusBar().showMessage("已取消绑定，请核对关卡")
             return False
         return True
 
-    def _start_title_scan(self) -> None:
-        session = self.live
-        if session is None or session.frame_image is None or self.catalog is None:
-            return
-        frame = session.frame_image.copy()
-        entries = tuple(self.catalog.entries)
-        font = game_font(session.game_dir)
-        token = ("title-scan", self.generation)
-        self._title_scan_token = token
-        self.runner.submit(
-            token,
-            lambda: scan_title(
-                frame, entries, font_path=None if font is None else str(font)
-            ),
-        )
-
     def _rescan_title(self) -> None:
         """绑定前以当前画面为准重抓并识别标题，避免沿用连接时的旧候选。"""
+        self.title_scan = None
         session = self.live
         if session is None or session.window is None or self.catalog is None:
             return
         try:
             image = capture_client(session.window, settle=0.15)
-        except Exception as exc:  # noqa: BLE001 - 抓帧失败时保留旧候选
+        except Exception as exc:
             self._log(f"绑定前重抓画面失败：{exc}")
             return
         session.frame_image = image
@@ -1083,42 +1119,8 @@ class MainWindow(QMainWindow):
             self.catalog.entries,
             font_path=None if font is None else str(font),
         )
-        self._apply_title_scan(report)
-        self._update_screenshot()
-
-    def _apply_title_scan(self, report: dict) -> None:
         self.title_scan = report
-        self.candidate_list.clear()
-        self._candidate_entries = {}
-        candidates = report.get("candidates") or ()
-        if report.get("reliable") and candidates:
-            top = candidates[0]
-            self.title_status.setText(
-                f"画面标题：{top['label']}（{top['score']:.2f}）；可从下方候选选择"
-            )
-            for item in candidates:
-                label = f"{item['label']}  {item['score']:.2f}"
-                widget = QListWidgetItem(label)
-                widget.setData(Qt.ItemDataRole.UserRole, item["spec"])
-                self.candidate_list.addItem(widget)
-            self._log(
-                "标题候选：" + "；".join(f"{item['label']}={item['score']:.2f}" for item in candidates)
-            )
-        else:
-            reason = report.get("reason") or "未能识别画面标题"
-            self.title_status.setText(reason)
-            self._log(f"标题识别：{reason}")
-
-    def _on_candidate_activated(self, item: QListWidgetItem) -> None:
-        spec = item.data(Qt.ItemDataRole.UserRole)
-        if not spec or self.catalog is None:
-            return
-        try:
-            entry = self.catalog.resolve(str(spec))
-        except (LayoutLookupError, LookupError, ValueError):
-            return
-        self._select_layout_entry(entry)
-        self.bind_layout(entry.spec)
+        self._update_screenshot()
 
     def rebuild_mainline(self) -> None:
         if self.game_dir is None:
@@ -1141,7 +1143,10 @@ class MainWindow(QMainWindow):
         if not self._require_live_session():
             return
         self.victory_confirmed = False
-        self._start_live_job(("live-prepare", self.generation), lambda: self.live.prepare(limit=1))
+        self.live_plan = None
+        self.live.resume()
+        session = self.live
+        self._start_live_job(("live-prepare", self.generation), lambda: session.prepare_auto(limit=1, explain=True))
         self.statusBar().showMessage("正在抓帧、识别、求解并绘图…（未发送输入）")
 
     def execute_live(self) -> None:
@@ -1151,23 +1156,14 @@ class MainWindow(QMainWindow):
         if not plan:
             QMessageBox.information(self, "还没有计划", "请先点「预览计划」，核对后再执行。")
             return
-        action_id = plan.get("action_id")
-        batch = plan.get("batch")
-        if self.auto_running:
-            self.auto_running = False
-        if batch:
-            batch_id = batch.get("batch_id")
-            self._start_live_job(
-                ("live-execute", self.generation, action_id),
-                lambda: self.live.execute_batch(batch_id),
-            )
-            self.statusBar().showMessage(f"正在执行批次 {batch_id}…")
-        else:
-            self._start_live_job(
-                ("live-execute", self.generation, action_id),
-                lambda: self.live.execute(action_id),
-            )
-            self.statusBar().showMessage(f"正在执行 {action_id}…")
+        session = self.live
+        action_id = plan["action_id"]
+        self.live_plan = None
+        self._start_live_job(
+            ("live-execute", self.generation, action_id),
+            lambda: session.execute_manual(action_id),
+        )
+        self.statusBar().showMessage(f"正在切换到游戏并核对单步 {action_id}…")
 
     def showEvent(self, event) -> None:
         super().showEvent(event)
@@ -1177,7 +1173,7 @@ class MainWindow(QMainWindow):
             if ctypes.windll.user32.RegisterHotKey(hwnd, 0x544D, 0x4000, 0x78):
                 self._hotkey_hwnd = hwnd
             else:
-                self._log("全局 F9 注册失败，可能已被占用。仍可使用工具栏「连续推进」。")
+                self._log("全局 F9 注册失败，可能已被占用。仍可使用工具栏「自动」。")
 
     def nativeEvent(self, event_type, message):
         if sys.platform == "win32" and bytes(event_type) == b"windows_generic_MSG":
@@ -1192,36 +1188,129 @@ class MainWindow(QMainWindow):
             self.stop_live()
             return
         if self._live_busy or self.live is None or not self.live.bound:
-            self.statusBar().showMessage("请先连接并绑定主线关卡，待当前任务结束后按 F9")
+            self.statusBar().showMessage("请先连接并绑定关卡，待当前任务结束后按 F9")
             return
-        if not self.live.puzzle.id.startswith("MAIN") or not self.live.options.execute:
-            self.statusBar().showMessage("连续推进仅支持实机主线关卡")
+        if not self.live.options.execute:
+            self.statusBar().showMessage("当前为只读预览模式")
             return
-        if self._advance is not None and self._advance.clicked:
+        if self._advance is not None and self._advance.started:
             self._continuous = True
             self._begin_advance()
-        else:
-            self.start_auto(continuous=True)
+            return
+        session = self.live
+        assert session is not None and session.puzzle is not None
+        state = self._advance_state
+        kind = level_kind(session.puzzle.id)
+        if kind == "extra" and not (state.matches(session) and state.current_idx is not None):
+            index = self._ask_extra_index()
+            if index is None:
+                self.statusBar().showMessage("已取消：未记录 Extra 当前位置，未启动")
+                self._log("F9 取消：没有提供 Extra 行列，未发送任何输入")
+                return
+            state.attach(session, index=index)
+            row, col = extra_cell(index)
+            self._log(f"Extra 当前位置：第 {row + 1} 行第 {col + 1} 列（idx {index}）")
+        elif kind == "main":
+            state.attach(session)
+        self._continuous = True
+        # 额外关也连续推进：胜利后返回选关并进入下一格；最后一格胜利即停。
+        self.start_auto(continuous=True)
+
+    def _ask_extra_index(self) -> int | None:
+        """F9 首次进入 Extra 时，一次问清当前正在玩的行列（从左上开始）。"""
+        dialog = QDialog(self)
+        dialog.setWindowTitle("Extra 当前位置")
+        form = QFormLayout(dialog)
+        hint = QLabel(
+            "请填写当前**正在玩**的格子（10 行 × 6 列，从左上开始）。\n"
+            "确认后先玩完当前关，胜利后再进入下一格；取消则不启动。"
+        )
+        hint.setWordWrap(True)
+        form.addRow(hint)
+        row_box, col_box = QSpinBox(dialog), QSpinBox(dialog)
+        row_box.setRange(1, 10)
+        col_box.setRange(1, COLS)
+        form.addRow("行（1–10，从上到下）", row_box)
+        form.addRow("列（1–6，从左到右）", col_box)
+        buttons = QDialogButtonBox(
+            QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel
+        )
+        buttons.accepted.connect(dialog.accept)
+        buttons.rejected.connect(dialog.reject)
+        form.addRow(buttons)
+        if dialog.exec() != QDialog.DialogCode.Accepted:
+            return None
+        return (row_box.value() - 1) * COLS + (col_box.value() - 1)
 
     def _begin_advance(self) -> None:
-        number = next_level(self.live.puzzle.id)
-        if number is None:
-            self._continuous = self.auto_running = False
-            self.statusBar().showMessage("已到主线末关，连续推进结束")
-            self._update_actions()
-            return
-        self.auto_running = True
         session = self.live
-        task = self._advance or Advance(number)
+        if session is None or session.puzzle is None:
+            self._stop_advance("当前没有可推进的绑定")
+            return
+        state = self._advance_state
+        route = state.plan(session)
+        if route is None:
+            self._stop_advance(
+                "已到最后一关，连续推进结束"
+                if level_kind(session.puzzle.id) == "extra"
+                else "无法确定下一关，连续推进结束"
+            )
+            return
+        state.begin(route)
+        if self._advance is not None and self._advance.started:
+            task = self._advance
+        else:
+            if route[0] == "main":
+                task = Advance(route[1])
+            else:
+                task = ExtraAdvance(route[1], source_id=session.puzzle.id,
+                                    board_confirmed=self.victory_confirmed)
+            self._advance = task
+        self.auto_running = True
         task.cancelled.clear()
-        self._advance = task
-        message = f"正在核对并进入第 {number} 关，F9 停止"
+        target = (
+            f"第 {route[1]} 关"
+            if route[0] == "main"
+            else self._extra_target_label(route[1])
+        )
+        message = f"正在核对并进入 {target}，F9 停止"
         self._log(message)
         self.statusBar().showMessage(message)
-        self._start_live_job(("live-advance", self.generation), lambda: task.run(session))
+        self._start_live_job(
+            ("live-advance", self.generation),
+            lambda: (
+                task.run(session, catalog=self.catalog, notify=self._notify_advance)
+                if isinstance(task, ExtraAdvance)
+                else task.run(session, notify=self._notify_advance)
+            ),
+        )
+
+    def _notify_advance(self, text: str) -> None:
+        """后台推进阶段 → 界面线程（只更新状态栏与日志，不碰棋盘状态）。"""
+        self._bridge.progress.emit(str(text))
+
+    def _on_advance_progress(self, text: str) -> None:
+        self.statusBar().showMessage(text)
+        self._log("推进：" + text)
+
+    @staticmethod
+    def _extra_target_label(index: int) -> str:
+        row, col = extra_cell(index)
+        return f"Extra 第 {row + 1} 行第 {col + 1} 列（idx {index}）"
+
+    def _stop_advance(self, message: str) -> None:
+        self.auto_running = False
+        self._continuous = False
+        self._advance_state.stop()
+        if self.live is not None:
+            self.live.end_perf("stopped")
+        self._log(message)
+        self.statusBar().showMessage(message)
+        self._update_actions()
 
     def _cancel_advance(self) -> None:
         self._continuous = False
+        self._advance_state.pause()
         if self._advance is not None:
             self._advance.cancelled.set()
 
@@ -1229,11 +1318,14 @@ class MainWindow(QMainWindow):
         if not self._require_live_session():
             return
         self._continuous = continuous
+        self.live_plan = None
         self.live.resume()
         self.auto_running = True
         self.victory_confirmed = False
         # 如果是暂停/停止后恢复，下一次计划要核对不会重复点击已经执行过的目标。
         self._resume_check = bool(self.live_by_action)
+        # 阶段 1：每局一份性能日志（F9 启动即开，停止/胜负/换关各自收尾）。
+        self.live.begin_perf("continuous" if continuous else "auto")
         self._log(("连续推进开始，F9 停止" if continuous else "自动运行开始")
                   + ("（核对恢复后不会重复点击）" if self._resume_check else ""))
         self.statusBar().showMessage("正在切换到 Tametsi，等待 1 秒后开始识别…")
@@ -1244,6 +1336,9 @@ class MainWindow(QMainWindow):
         self.auto_running = False
         if self.live is not None:
             self.live.request_stop("paused")
+            # 暂停即分段：这一段的日志先收尾（在途批次结束后真正落盘），
+            # 恢复后重新开一份，两段可以各自汇总。
+            self.live.end_perf("paused")
         self._log("暂停：不再派发尚未发出的点击")
         self.statusBar().showMessage("已请求暂停；已发出的动作会照常确认")
         self._update_actions()
@@ -1251,8 +1346,10 @@ class MainWindow(QMainWindow):
     def stop_live(self) -> None:
         self._cancel_advance()
         self.auto_running = False
+        self.live_plan = None
         if self.live is not None:
             self.live.request_stop("stopped")
+            self.live.end_perf("stopped")
         self._log("停止：取消未发送的点击")
         self.statusBar().showMessage("已停止")
         self._update_actions()
@@ -1260,7 +1357,12 @@ class MainWindow(QMainWindow):
     def _auto_tick(self) -> None:
         if not self.auto_running or self.live is None or self._live_busy:
             return
-        self._start_live_job(("live-prepare", self.generation), lambda: self.live.prepare(limit=None))
+        # 阶段 2B-1：连续自动的轮次之间允许复用上一批的批尾整帧（一次性、有帧龄上限）。
+        # 首轮走 ``prepare_auto``，手动预览走 ``act_prepare``，都不带 carry。
+        self._start_live_job(
+            ("live-prepare", self.generation),
+            lambda: self.live.prepare(limit=None, carry=True),
+        )
 
     def _start_live_job(self, token, fn) -> None:
         if self._live_busy:
@@ -1307,16 +1409,25 @@ class MainWindow(QMainWindow):
     def _on_job_done(self, token, result) -> None:
         kind = token[0]
         if kind == "live-advance":
+            task = self._advance
+            if isinstance(task, ExtraAdvance):
+                for note in task.notes:
+                    self._log("推进：" + note)
+                task.notes.clear()
             if token[1] != self.generation:
+                self._log("丢弃过期推进结果")
                 return
             self._live_busy = False
             self._live_kind = None
             if not self.auto_running or not self._continuous or result is None:
                 self.auto_running = False
+                self._continuous = False
                 self._update_actions()
                 return
             self.live.close()
             self.live = result
+            # 目标绑定通过且被当前 generation 接受后才提交索引：重试不会让 idx 多加一次。
+            self._advance_state.commit(result)
             self._advance = None
             self.generation += 1
             self.live_history.clear()
@@ -1324,10 +1435,9 @@ class MainWindow(QMainWindow):
             self.evidence_cache.clear()
             self.history_tree.clear()
             self.title_scan = None
-            self.candidate_list.clear()
             self.live_puzzle_path = result.puzzle.source
             self.victory_confirmed = False
-            self._apply_binding(result.binding)
+            self._apply_binding(result.binding, trusted_advance=True)
             if self.live.bound:
                 self._auto_tick()
             else:
@@ -1337,11 +1447,6 @@ class MainWindow(QMainWindow):
             self._live_busy = False
             self._live_kind = None
             self._update_actions()
-        if kind == "title-scan":
-            if token[1] != self.generation:
-                return
-            self._apply_title_scan(result)
-            return
         if kind == "preset-build":
             self._live_busy = False
             self._live_kind = None
@@ -1368,7 +1473,7 @@ class MainWindow(QMainWindow):
                 return
             if cache_key is not None:
                 self.evidence_cache[cache_key] = result
-            if action_id == self.current_action:
+            if self._accept_evidence(token):
                 self._render_evidence(result)
                 self.statusBar().showMessage(
                     f"{action_id} 依据已生成：{result.get('mode')}"
@@ -1381,6 +1486,12 @@ class MainWindow(QMainWindow):
             if result.get("review_note"):
                 self._log("自动复核 · " + result["review_note"])
             if kind == "live-prepare":
+                if result.get("type") == "plan" and self.live.controller.stop_requested:
+                    self.live_plan = None
+                    self._update_actions()
+                    return
+                # 阶段 2A：GUI 线程真正收到计划事件的时刻（首击链路的第二段起点）。
+                self.live.mark("gui")
                 self._handle_plan(result)
             else:
                 self._handle_execution(result)
@@ -1389,7 +1500,7 @@ class MainWindow(QMainWindow):
                 self._repaint()
                 self._update_screenshot()
 
-    def _apply_binding(self, event: dict) -> None:
+    def _apply_binding(self, event: dict, *, trusted_advance: bool = False) -> None:
         session = self.live
         if session is None or session.puzzle is None or session.controller is None:
             self._log("绑定结果缺少会话或控制器")
@@ -1402,9 +1513,11 @@ class MainWindow(QMainWindow):
         tiles = int(stats.get("tiles") or event.get("tiles") or 0)
         scan = self.title_scan or {}
         # 未进棋盘时自动标定可能把选关菜单的方格当成棋盘：标题读不到、且大量“已翻格”
-        # 没有数字时不做绑定，保留截图等用户复核。
+        # 没有数字时不做绑定，保留截图等用户复核。连续推进的候选试绑已在后台用标题
+        # 与结构核对过，不再用这条“看起来不像”的启发式重复拒绝。
         if (
-            not scan.get("reliable")
+            not trusted_advance
+            and not scan.get("reliable")
             and tiles
             and int(stats.get("unreadable") or 0) > tiles * 0.25
             and int(stats.get("opened") or 0) > tiles * 0.1
@@ -1456,8 +1569,13 @@ class MainWindow(QMainWindow):
         labels = clue_labels(puzzle, layout)
         self._install_board(layout, labels)
         window = event.get("window") or {}
+        index_note = ""
+        state = self._advance_state
+        if state.mode == "extra" and state.matches(session) and state.current_idx is not None:
+            row, col = extra_cell(state.current_idx)
+            index_note = f" · Extra 第 {row + 1} 行第 {col + 1} 列（idx {state.current_idx}）"
         self.level_label.setText(
-            f"实机：{puzzle.title} [{puzzle.id}] · 窗口 {window.get('hwnd')} · "
+            f"实机：{puzzle.title} [{puzzle.id}]{index_note} · 窗口 {window.get('hwnd')} · "
             f"{event.get('calibration')}"
         )
         self.layout_combo.setCurrentText(
@@ -1505,8 +1623,25 @@ class MainWindow(QMainWindow):
             self._log("结构核对未通过：请先核对画面与所选关卡；预览与单步仍可手动尝试")
         self._update_actions()
 
+    def _accept_evidence(self, token) -> bool:
+        _, generation, action_id = token
+        return (generation == self.generation and action_id == self.current_action
+                and not self.auto_running
+                and not (self.live_plan and self.live_plan.get("recorded")
+                         and self.live_plan.get("action_id") == action_id))
+
     def _on_job_failed(self, token, detail: str) -> None:
         kind = token[0]
+        if kind == "live-advance":
+            task = self._advance
+            if isinstance(task, ExtraAdvance):
+                for note in task.notes:
+                    self._log("推进：" + note)
+                task.notes.clear()
+        if kind == "evidence":
+            self._evidence_keys.pop(token, None)
+            if not self._accept_evidence(token):
+                return
         if kind == "live-advance" and token[1] != self.generation:
             return
         self.last_error = detail
@@ -1514,6 +1649,10 @@ class MainWindow(QMainWindow):
             self._live_busy = False
             self._live_kind = None
             self.auto_running = False
+            if self.live is not None:
+                self.live.end_perf(
+                    "error", error=detail.splitlines()[0], stage=kind
+                )
             self._update_actions()
         if kind == "evidence":
             self.evidence_title.setText(f"依据生成失败：{detail.splitlines()[0]}")
@@ -1540,8 +1679,6 @@ class MainWindow(QMainWindow):
             self.live_plan = event
             observation = observation_from_json(event.get("observation"))
             action = event.get("action") or {}
-            from ..solver.model import Action, ActionKind
-
             action_obj = Action(ActionKind(action["kind"]), action["tile_id"])
             batch = event.get("batch")
             candidates = event.get("candidates") or ()
@@ -1565,6 +1702,10 @@ class MainWindow(QMainWindow):
             )
             self._fill_counts(self._live_counts(observation, event.get("observation")))
             self._update_screenshot()
+            # 阶段 2A：画板绘制请求已提交（``update()`` 返回）。这不等于已经上屏：
+            # Qt 的合成与显示在本进程之外，日志不声称测得物理呈现时间。
+            if self.live is not None:
+                self.live.mark("paint")
             self.current_action = event.get("action_id")
             self._render_evidence(None)
             clue_hint = self._clue_hint(event)
@@ -1577,7 +1718,11 @@ class MainWindow(QMainWindow):
                 # 自动模式不生成详细依据，保留冻结观察供事后按需重算。
                 self._run_auto_step(event)
             else:
-                self._request_live_evidence(event.get("action_id"))
+                self._update_actions()
+                if event.get("recorded"):
+                    self._show_plan_evidence(event, action)
+                else:
+                    self._request_live_evidence(event.get("action_id"))
             return
         if kind == "geometry":
             # 阶段 13：窗口移动/缩放/DPI 变化。旧计划已作废，截图与已发历史保留；
@@ -1642,6 +1787,9 @@ class MainWindow(QMainWindow):
     def _run_auto_step(self, plan_event: dict) -> None:
         batch = plan_event.get("batch")
         action_id = plan_event.get("action_id")
+        # 阶段 2A：派发线程提交的时刻（之后只剩线程池排队与适配器自身的核对）。
+        if self.live is not None:
+            self.live.mark("dispatch")
         if batch:
             batch_id = batch.get("batch_id")
             self._start_live_job(
@@ -1660,15 +1808,24 @@ class MainWindow(QMainWindow):
         self.live_plan = None
         self.victory_confirmed = True
         self.current_action = None
+        if self.live is not None:
+            self.live.end_perf("victory")
         self._render_evidence(None)
         self._full_highlight = Highlight()
         message = "已确认胜利，准备进入下一关" if advance else "已确认胜利，自动运行已停止"
+        # 胜利画面可能遮住 HUD。仅归零显示，保留求解和历史所用的原始计数。
+        final_hud = {
+            key: 0 for key, clue in self.scene.labels.items()
+            if clue.kind in ("total", "color")
+        } if self.scene is not None else {}
         if data and self.live is not None:
             observation = observation_from_json(data)
             self._paint(tile_views(self.live.puzzle, observation), Highlight(),
-                        observation.clue_counts, message, data.get("hud_counts"))
+                        observation.clue_counts, message, final_hud)
             self._fill_counts(self._live_counts(observation, data))
         else:
+            if self.scene is not None:
+                self.scene.hud_counts = final_hud
             self._repaint()
         self._update_screenshot()
         self._log(message)
@@ -1779,6 +1936,10 @@ class MainWindow(QMainWindow):
 
     def _request_live_evidence(self, action_id: str | None) -> None:
         if not action_id or self.live is None:
+            return
+        if self.auto_running:
+            # 阶段 2A：自动派发与确认期间不做解释/复证任务——它会在同一台机器上与
+            # 抓帧、识别抢 CPU，直接拉长下一次首击，且结果不会被自动流程使用。
             return
         token = ("evidence", self.generation, action_id)
         self._evidence_keys[token] = ("live", self.generation, action_id)
@@ -1895,16 +2056,13 @@ class MainWindow(QMainWindow):
         self.act_puzzle.setEnabled(not busy)
         self.bind_button.setEnabled(live_ready and not busy)
         self.rebuild_button.setEnabled(self.game_dir is not None and not busy)
-        self.act_prepare.setEnabled(bound and not busy)
-        self.act_step.setEnabled(bound and not busy and self.live_plan is not None)
-        self.act_auto.setEnabled(bound and not busy and not self.auto_running)
-        self.act_continuous.setEnabled(bound and (not busy or self.auto_running))
-        self.act_continuous.setText("停止 F9" if self.auto_running else "连续推进 F9")
-        self.act_pause.setEnabled(bound)
-        self.act_stop.setEnabled(bound)
-        self.act_prev.setEnabled(self.history is not None)
-        self.act_next.setEnabled(self.history is not None)
-        self.act_after.setEnabled(self.history is not None)
+        self.act_prepare.setEnabled(bound and not busy and not self.auto_running)
+        self.act_step.setEnabled(bound and self.live.options.execute and not busy and not self.auto_running
+                                 and self.live_plan is not None and not self.live_plan.get("batch"))
+        self.act_continuous.setEnabled(bound and self.live.options.execute and (not busy or self.auto_running))
+        self.act_continuous.setText("停止 F9" if self.auto_running else "自动 F9")
+        for control in (self.act_prev, self.act_next, self.act_after):
+            control.setVisible(self.history is not None)
 
     def save_screenshot_dialog(self) -> None:
         path, _ = QFileDialog.getSaveFileName(self, "保存界面截图", "gui.png", "PNG (*.png)")
@@ -1929,6 +2087,7 @@ class MainWindow(QMainWindow):
             self.live.request_stop("window-closed")
             self.live.close()
         self.runner.shutdown(1500)
+        close_region_grabber()
         super().closeEvent(event)
 
 

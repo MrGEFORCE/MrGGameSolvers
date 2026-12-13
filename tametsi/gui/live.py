@@ -17,6 +17,7 @@
 from __future__ import annotations
 
 import json
+import os
 import time
 from dataclasses import dataclass
 from pathlib import Path
@@ -27,6 +28,7 @@ from ..live.calibration import CalibrationError, recheck_centers
 from ..live.catalog import LayoutLookupError, resolve_layout
 from ..live.counts import CountCache
 from ..live.evidence import EvidenceLookupError, evidence_for_plan, verify_with_puzzle
+from ..live.explain import recorded_view
 from ..live.glyphs import GlyphStore
 from ..live.install import declared_canvas, find_game_dir, tametsi_windows
 from ..live.identity import IDENTITY_CODES, LevelIdentity
@@ -45,6 +47,7 @@ from ..live.window import (
     find_window,
 )
 from ..pos_det import Puzzle
+from ..solver import Action, ActionKind, Observation
 
 
 class LiveError(RuntimeError):
@@ -94,6 +97,8 @@ class LiveSession:
         self.title_probe = None
         # 阶段 13：最近一次抓帧的画布几何（窗口移动/缩放/DPI 变化靠它识别）。
         self.canvas_geometry: CanvasGeometry | None = None
+        #: 阶段 2C：浏览单步来源的次数（只读记录，不触发求解或复证）。
+        self.explain_views = 0
 
     @property
     def bound(self) -> bool:
@@ -105,8 +110,64 @@ class LiveSession:
     def timings(self) -> TimingConfig:
         timings = PRESETS.get(self.options.preset, TimingConfig.fast)()
         if self.options.batch_size is not None:
-            timings = timings.with_changes(batch_size=max(1, int(self.options.batch_size)))
+            # ``0`` 与 ``StepController`` 的口径一致：本轮全部已证明动作（不设上限）。
+            timings = timings.with_changes(batch_size=max(0, int(self.options.batch_size)))
+        if not self.reuse_enabled():
+            # 阶段 2B-1 的独立回退开关：只关"复用上一批批尾快照"，其余安全检查不变。
+            timings = timings.with_changes(carry_tail=False)
+        mode = self.incremental_mode()
+        if mode != "on":
+            # 阶段 2B-2 的独立开关：``off`` 每帧全读，``compare`` 全读 + 比对（诊断）。
+            timings = timings.with_changes(incremental_mode=mode)
+        if self.advance_enabled():
+            timings = timings.with_changes(advance_mode="on")
+        if not self.background_fast_enabled():
+            # 阶段 2B-4 的对照开关：只关背景统计快路，区域截图始终启用。
+            timings = timings.with_changes(background_fast=False)
+        probe = self.background_probe_mode()
+        if probe is not None:
+            # 阶段 3A-B 的独立开关：未设置环境变量时沿用 TimingConfig 默认值。
+            timings = timings.with_changes(background_probe=probe)
         return timings
+
+    @staticmethod
+    def reuse_enabled() -> bool:
+        """批尾复用是否启用；``TAMETSI_REUSE=0`` 可整段关掉（不需要改代码）。"""
+        value = os.environ.get("TAMETSI_REUSE", "1").strip().lower()
+        return value not in ("0", "false", "no", "off")
+
+    @staticmethod
+    def incremental_mode() -> str:
+        """逐格增量识别的模式：``TAMETSI_INCREMENTAL=0`` 关闭，``compare`` 只比对不省时。"""
+        value = os.environ.get("TAMETSI_INCREMENTAL", "on").strip().lower()
+        if value in ("0", "false", "no", "off"):
+            return "off"
+        if value == "compare":
+            return "compare"
+        return "on"
+
+    @staticmethod
+    def advance_enabled() -> bool:
+        """标雷预读默认关闭，设置 TAMETSI_ADVANCE=1 可做实机对照。"""
+        value = os.environ.get("TAMETSI_ADVANCE", "0").strip().lower()
+        return value in ("1", "true", "yes", "on")
+
+    @staticmethod
+    def background_fast_enabled() -> bool:
+        """背景统计快路（阶段 2B-4）默认开启；``TAMETSI_BG_FAST=0`` 只关它，用于同版对照。"""
+        value = os.environ.get("TAMETSI_BG_FAST", "1").strip().lower()
+        return value not in ("0", "false", "no", "off")
+
+    @staticmethod
+    def background_probe_mode() -> bool | None:
+        """背景候选精确统计（阶段 3A-B）：``TAMETSI_BG_PROBE=0/1`` 强制开关。
+
+        未设置时返回 ``None``，由 :class:`~tametsi.live.timing.TimingConfig` 的默认值决定。
+        """
+        value = os.environ.get("TAMETSI_BG_PROBE")
+        if value is None or not value.strip():
+            return None
+        return value.strip().lower() not in ("0", "false", "no", "off")
 
     @staticmethod
     def discover_windows() -> list[WindowInfo]:
@@ -183,8 +244,20 @@ class LiveSession:
             self.bind_layout(self.options.puzzle_path, capture=False)
         return event
 
-    def bind_layout(self, spec, *, capture: bool = True, title_probe=None) -> dict:
-        """解析布局、抓帧标定并建立后端/控制器；失败抛 :class:`LiveError`。"""
+    def bind_layout(
+        self,
+        spec,
+        *,
+        capture: bool = True,
+        title_probe=None,
+        frame=None,
+        save_calibration: bool = True,
+    ) -> dict:
+        """解析布局、抓帧标定并建立后端/控制器；失败抛 :class:`LiveError`。
+
+        ``frame`` 给定时只在这一张**冻结帧**上标定与识别，不抓新图（阶段 4A 候选试绑）。
+        ``save_calibration=False`` 时自动标定结果只留在内存，候选失败不会污染正式标定缓存。
+        """
         self._review_frame = None
         if not self.connected or self.window is None:
             raise LiveError("尚未连接窗口", code="not-connected")
@@ -194,7 +267,11 @@ class LiveSession:
             raise LiveError(f"无法解析关卡：{exc}", code="layout") from exc
         try:
             size = self._canvas_size(self.window)
-            if capture or self.frame_image is None:
+            if frame is not None:
+                image = frame
+                if self.canvas_geometry is None:
+                    self.canvas_geometry = canvas_geometry(self.window, size)
+            elif capture or self.frame_image is None:
                 image, geometry = capture_canvas(
                     self.window, size, settle=self.timings.initial_settle
                 )
@@ -206,7 +283,11 @@ class LiveSession:
                 if self.canvas_geometry is None:
                     self.canvas_geometry = canvas_geometry(self.window, size)
             calibration = resolve_calibration(
-                puzzle, image, path=self.options.calibration, auto=True
+                puzzle,
+                image,
+                path=self.options.calibration,
+                auto=True,
+                save=save_calibration,
             )
         except (WindowError, CalibrationError, ValueError) as exc:
             raise LiveError(f"标定失败：{exc}", code="calibration") from exc
@@ -219,7 +300,15 @@ class LiveSession:
             timings=self.timings,
             title_probe=title_probe if title_probe is not None else self.title_probe,
         )
-        verification, snapshot = self._verify_binding(backend, puzzle, calibration)
+        frozen = None
+        if frame is not None:
+            try:
+                frozen = backend.snapshot_from_frame(image, geometry=self.canvas_geometry)
+            except SessionStop as exc:
+                raise LiveError(f"冻结帧识别失败：{exc}", code=exc.code) from exc
+        verification, snapshot = self._verify_binding(
+            backend, puzzle, calibration, snapshot=frozen
+        )
         identity = None
         if snapshot is not None:
             identity = LevelIdentity.from_snapshot(
@@ -231,9 +320,8 @@ class LiveSession:
             # 阶段 11：绑定帧直接交给适配器复用，预览不再多抓一张。
             backend.seed(snapshot)
         timings = self.timings
-        if self.options.batch_size is None and self.options.preset == "fast":
-            # 自动模式执行本轮所有可派发动作。预览单步仍由 limit=1 限制。
-            timings = timings.with_changes(batch_size=len(puzzle.tiles))
+        # 阶段 1：自动模式一轮派发本轮全部已证明动作（``batch_size == 0`` 即不设上限）；
+        # 显式 ``batch_size`` 仍是硬上限，单步预览仍由 ``limit=1`` 限制。
         controller = StepController(
             puzzle,
             backend,
@@ -285,13 +373,15 @@ class LiveSession:
         return event
 
     def _verify_binding(
-        self, backend: LiveBackend, puzzle: Puzzle, calibration
+        self, backend: LiveBackend, puzzle: Puzzle, calibration, *, snapshot=None
     ) -> tuple[dict, object | None]:
-        """绑定前核对：标定几何、可见线索与线索位置；同时返回这一帧供身份核对用。"""
+        """绑定前核对：标定几何、可见线索与线索位置；同时返回这一帧供身份核对用。
+
+        ``snapshot`` 给定时直接核对该冻结帧，不再抓新图（阶段 4A 候选试绑）。
+        """
         checks: list[str] = []
         warnings: list[str] = []
         stats: dict = {}
-        snapshot = None
         validation = calibration.validation or {}
         ok = True
         if validation:
@@ -308,12 +398,17 @@ class LiveSession:
             if validation.get("ok") is False:
                 ok = False
                 checks.append("自动标定自检未通过")
-        try:
-            snapshot = backend.capture(focus=False, settle=0.0)
-            stats = dict(snapshot.analysis.recognition.stats or {})
-        except (WindowError, Exception) as exc:  # noqa: BLE001 - 核对失败不阻止手动绑定
-            warnings.append(f"绑定时的整帧识别失败：{exc}")
-            stats = {}
+        if snapshot is None:
+            try:
+                snapshot = backend.capture(focus=False, settle=0.0)
+            except (WindowError, Exception) as exc:  # noqa: BLE001 - 核对失败不阻止手动绑定
+                warnings.append(f"绑定时的整帧识别失败：{exc}")
+                stats = {}
+        if snapshot is not None:
+            try:
+                stats = dict(snapshot.analysis.recognition.stats or {})
+            except Exception:  # noqa: BLE001 - 冻结帧/抓帧都应带识别结果
+                stats = {}
         if stats:
             if puzzle.clue_lines and not stats.get("clue_read"):
                 ok = False
@@ -395,6 +490,7 @@ class LiveSession:
 
     def unbind(self) -> None:
         """保留窗口连接，清掉布局与控制器；旧计划一并作废。"""
+        self.end_perf("unbind")
         self.puzzle = None
         self.controller = None
         self.backend = None
@@ -408,6 +504,33 @@ class LiveSession:
     def close(self) -> None:
         self.connected = False
         self.unbind()
+
+    # -- 性能日志（阶段 1） -------------------------------------------
+
+    def begin_perf(self, label: str = "auto") -> None:
+        """按 F9 启动时开一局性能日志；控制器不可用时什么都不做。"""
+        controller = self.controller
+        if controller is None:
+            return
+        controller.begin_run(label)
+
+    def end_perf(self, code: str | None = None, *, error: str | None = None,
+                 stage: str | None = None) -> None:
+        """停止、胜利、换关、失败时收尾；写盘失败不影响任何安全检查。"""
+        controller = self.controller
+        if controller is None:
+            return
+        controller.end_run(code, error=error, stage=stage)
+
+    def mark(self, name: str) -> None:
+        """在首击链路上补一个标记（``gui_plan`` / ``gui_paint`` / ``dispatch``）。
+
+        只写性能日志用的时间戳；不在连接/绑定期间调用，避免给旧计划串上标记。
+        """
+        controller = self.controller
+        if controller is None:
+            return
+        controller.mark(name)
 
     # -- 计划与执行 ---------------------------------------------------
 
@@ -617,19 +740,43 @@ class LiveSession:
             self.frame_image = after.frame
             self._review_frame = after.frame
 
-    def prepare_auto(self) -> dict:
-        """每次手动启动自动模式只切一次前台，后续批次仍使用普通预览。"""
+    def _focus_for_manual_request(self) -> dict | None:
+        """从 GUI 发起的操作需先让出前台，连续批次不在这里等待。"""
         controller = self._require()
         if not bring_to_front(self.window):
             return controller.pause("lost-focus", "无法将 Tametsi 切到前台，未发送输入")
         time.sleep(1.0)
         if controller.stop_requested:
             return controller.pause("paused", "启动等待期间已取消，未发送输入")
+        return None
+
+    def execute_manual(self, action_id: str) -> dict:
+        """复用预览的动作 ID，由执行入口重新核对现场，不重新选动作。"""
+        failure = self._focus_for_manual_request()
+        return failure if failure is not None else self.execute(action_id)
+
+    def prepare_auto(self, *, limit: int | None = None, explain: bool = False) -> dict:
+        failure = self._focus_for_manual_request()
+        if failure is not None:
+            return failure
         # 绑定后可能已操作或重置过棋盘，不能复用绑定时的画面。
         self.backend.take_seed()
-        return self.prepare(limit=None)
+        return self.prepare(limit=limit, explain=explain)
 
-    def prepare(self, limit: int | None = 1, *, _recovering: bool = False) -> dict:
+    def prepare(
+        self,
+        limit: int | None = 1,
+        *,
+        carry: bool = False,
+        _recovering: bool = False,
+        explain: bool = False,
+    ) -> dict:
+        """生成计划。
+
+        ``carry=True`` 仅供**连续自动运行**的轮次之间使用（阶段 2B-1）：允许适配器
+        一次性复用上一批的批尾整帧；能否复用它自己判断，失效就照旧抓新帧。手动预览、
+        首轮、暂停恢复、窗口恢复一律 ``carry=False``，也就是全新观察。
+        """
         controller = self._require()
         self._review_frame = None
         # 阶段 13：窗口移动/缩放/DPI 变化时先作废旧计划并重建会话，再重新预览。
@@ -638,14 +785,15 @@ class LiveSession:
             if geometry is not None and self.geometry_changed(geometry):
                 return self.recover_geometry(geometry)
         # 预览必须基于当前画面：丢掉绑定/上一轮缓存的快照，避免退出棋盘或切关后
-        # 仍用旧画面给出计划。
+        # 仍用旧画面给出计划。只有连续自动的 carry 分支保留上一批批尾帧，且复用资格
+        # 由适配器判定（身份、帧龄、冲突、胜利等），不在这里放宽。
         adapter = getattr(controller, "adapter", None)
-        if adapter is not None and hasattr(adapter, "refresh"):
+        if adapter is not None and hasattr(adapter, "refresh") and not carry:
             adapter.refresh()
         if getattr(controller, "ended", None) is not None:
             # 同一窗口可以 RESET 重玩，重新从画面判断是否结束。
             controller.ended = None
-        event = controller.prepare(limit=limit)
+        event = controller.prepare(limit=limit, carry=carry, explain=explain)
         self._record_review(controller, event)
         if isinstance(self.backend, LiveBackend):
             self.identity = self.backend.identity
@@ -740,6 +888,26 @@ class LiveSession:
                 break
         if not action:
             raise EvidenceLookupError(f"动作 {action_id} 缺少定义")
+        recorded = entry.get("recorded")
+        if recorded:
+            # 阶段 2C：直接使用单步求解时记下的来源，不再求解/复证。
+            self.explain_views += 1
+            summary = entry.get("observation") or {}
+            observation = Observation(
+                dict(summary.get("open_clues") or {}),
+                dict(summary.get("clue_counts") or {}),
+                frozenset(summary.get("confirmed_mines") or ()),
+            )
+            return recorded_view(
+                self.puzzle,
+                observation,
+                Action(ActionKind(action["kind"]), action["tile_id"]),
+                recorded,
+                action_id=action_id,
+                batch_id=(entry.get("batch") or {}).get("batch_id"),
+                proof_id=entry.get("snapshot_id"),
+                hud=summary.get("hud_counts"),
+            )
         data = evidence_for_plan(
             {"observation": entry.get("observation"), "action": action},
             self.puzzle,

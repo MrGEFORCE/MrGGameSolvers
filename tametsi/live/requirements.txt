@@ -1,3 +1,5 @@
 numpy>=1.24
 Pillow>=10.0
 scipy>=1.10
+# 阶段 2B-4：实机抓帧按目标矩形直接 BitBlt（Pillow 的 ImageGrab 会先抓整屏再裁剪）。
+mss>=10.1

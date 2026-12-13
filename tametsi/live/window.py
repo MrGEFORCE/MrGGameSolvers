@@ -14,10 +14,21 @@
 
 - 游戏画布固定 **1024×768**，锚定**客户区左上角**（画布偏移 ``(0, 0)``），不随窗口缩放：
   客户区放大只是露出桌面，客户区缩小是裁切画布（右上角的 HUD 会被切掉）。
-- 客户区越出屏幕时，屏幕拷贝中越界部分是纯黑填充（``ImageGrab`` 补黑），底部还可能压到
+- 客户区越出屏幕时，屏幕拷贝中越界部分是纯黑填充（BitBlt 越界补黑），底部还可能压到
   任务栏；这类帧不能用来识别，必须整块拒绝。
 - 因此抓帧按**画布子矩形**进行，屏幕坐标 = ``画布原点 + 画布坐标``；窗口移动只改变画布
   原点，客户区变大不影响画布内容，只有客户区小于画布或画布越出屏幕才必须停下。
+
+阶段 2B-4 的抓图后端（本轮改动）：
+
+- 实机所有抓帧统一走 :func:`grab_region`：把请求矩形原样交给 ``BitBlt``，**绝不先抓
+  全屏/虚拟桌面再裁剪**。之前用的 ``PIL.ImageGrab.grab(bbox=...)`` 在本机会先拷整块
+  虚拟桌面（2560×1440）再裁出 1024×768，实测每次约 37 ms；mss 10.1 的 Windows 后端
+  直接把 ``left/top/width/height`` 传给 ``BitBlt``，同一矩形约 8~10 ms。
+- 两种后端拿到的都是桌面合成后的像素（遮挡物照样出现在画面里），因此这里只换抓图后端，
+  不改变“窗口必须在最前”的语义，也不改变任何几何核对、计时字段或异常类型。
+- mss 句柄按线程各一份（``RegionGrabber``），只在创建它的线程抓图，也只在该线程释放；
+  抓图失败先把句柄释放掉再抛 :class:`WindowError`，下一次自动重建。
 """
 
 from __future__ import annotations
@@ -25,12 +36,14 @@ from __future__ import annotations
 import ctypes
 import ctypes.wintypes as wintypes
 import sys
+import threading
 import time
 from dataclasses import dataclass
 from pathlib import Path
+from weakref import WeakSet
 
 import numpy as np
-from PIL import Image, ImageGrab
+from PIL import Image
 
 
 class WindowError(RuntimeError):
@@ -466,6 +479,177 @@ def require_press_target(
     return info
 
 
+# ---- 区域抓取（阶段 2B-4） --------------------------------------------------
+
+#: 只记录一次的区域抓图统计（进程累计；会话按开始/结束时取差）。
+_STAT_LOCK = threading.Lock()
+_STATS: dict = {"grabs": 0, "rebuilds": 0, "failures": 0, "sizes": {}}
+#: 每个线程一份句柄；句柄只允许在创建它的线程里抓图与释放。
+_LOCAL = threading.local()
+# 统计不应延长退出线程的抓图器寿命。
+_GRABBERS: WeakSet[RegionGrabber] = WeakSet()
+
+
+def _mss_screen():
+    """新建一个 mss 实例（延迟导入：离线回放与测试不需要它）。"""
+    import mss  # noqa: PLC0415 - 只在真正抓图时导入
+
+    return mss.mss()
+
+
+def validated_rect(left, top, width, height) -> tuple[int, int, int, int]:
+    """校验抓图矩形：必须是整像素、宽高为正，否则抛 :class:`WindowError`（不抓图）。"""
+    try:
+        left, top, width, height = int(left), int(top), int(width), int(height)
+    except (TypeError, ValueError) as exc:
+        raise WindowError(
+            f"抓图矩形非法：left={left!r} top={top!r} width={width!r} height={height!r}"
+        ) from exc
+    if width <= 0 or height <= 0:
+        raise WindowError(f"抓图矩形宽高必须为正：{width}×{height}（left={left}, top={top}）")
+    return (left, top, width, height)
+
+
+class RegionGrabber:
+    """一个线程一份的屏幕区域抓图器（mss 的 Windows 后端直接 BitBlt 请求矩形）。
+
+    只做三件事：按矩形抓一帧 BGRA、把 BGRA 转成**独立、C 连续**的 RGB 数组、失败时释放
+    句柄好让下一次重建。句柄不跨线程共用：``owner`` 记创建它的线程，抓图与释放都要求
+    回到那个线程。
+    """
+
+    def __init__(self, factory=None) -> None:
+        self._factory = factory if factory is not None else _mss_screen
+        self._screen = None
+        self.owner = threading.get_ident()
+        self.grabs = 0
+        self.rebuilds = 0
+        self.failures = 0
+        self.last_rect: tuple[int, int, int, int] | None = None
+
+    @property
+    def open(self) -> bool:
+        return self._screen is not None
+
+    def _handle(self):
+        if self._screen is None:
+            self._screen = self._factory()
+        return self._screen
+
+    def grab_bgra(self, left, top, width, height) -> np.ndarray:
+        """按矩形抓一帧，返回 ``(height, width, 4)`` 的 BGRA（新分配的缓冲）。"""
+        if threading.get_ident() != self.owner:
+            # 句柄属于创建它的线程：跨线程调用会共用同一个 GDI 缓冲，直接拒绝。
+            raise WindowError("区域抓图句柄不能在别的线程使用")
+        rect = validated_rect(left, top, width, height)
+        try:
+            screen = self._handle()
+            shot = screen.grab(
+                {"left": rect[0], "top": rect[1], "width": rect[2], "height": rect[3]}
+            )
+            array = np.asarray(shot, dtype=np.uint8)
+            if array.shape != (rect[3], rect[2], 4):
+                raise ValueError(f"区域抓取尺寸不符，得到 {array.shape}")
+        except Exception as exc:  # mss 的失败类型随驱动而异，统一成 WindowError
+            self.failures += 1
+            self.close()
+            self.rebuilds += 1
+            with _STAT_LOCK:
+                _STATS["failures"] += 1
+                _STATS["rebuilds"] += 1
+            raise WindowError(
+                f"区域抓取失败（{rect[2]}×{rect[3]} @ {rect[0]},{rect[1]}）：{exc}"
+            ) from exc
+        self.grabs += 1
+        self.last_rect = rect
+        key = f"{rect[2]}x{rect[3]}"
+        with _STAT_LOCK:
+            _STATS["grabs"] += 1
+            _STATS["sizes"][key] = _STATS["sizes"].get(key, 0) + 1
+        return array
+
+    def close(self) -> bool:
+        """在所属线程释放句柄；返回之前是否真的有句柄。"""
+        screen, self._screen = self._screen, None
+        if screen is None:
+            return False
+        try:
+            screen.close()
+        except Exception:  # pragma: no cover - 释放失败不影响后续重建
+            self.failures += 1
+        return True
+
+
+def region_grabber() -> RegionGrabber:
+    """取当前线程的区域抓图器（第一次调用时创建，并在本线程登记）。"""
+    grabber = getattr(_LOCAL, "grabber", None)
+    if grabber is None:
+        grabber = RegionGrabber()
+        _LOCAL.grabber = grabber
+        with _STAT_LOCK:
+            _GRABBERS.add(grabber)
+    return grabber
+
+
+def close_region_grabber() -> bool:
+    """释放当前线程的句柄（只允许在本线程调用）；返回是否释放成功。"""
+    grabber = getattr(_LOCAL, "grabber", None)
+    if grabber is None:
+        return False
+    released = grabber.close()
+    _LOCAL.grabber = None
+    with _STAT_LOCK:
+        _GRABBERS.discard(grabber)
+    return released
+
+
+def grab_region(
+    left,
+    top,
+    width: int,
+    height: int,
+    *,
+    timings: dict | None = None,
+) -> np.ndarray:
+    """按屏幕矩形抓一帧，返回 ``(height, width, 3)`` 的 uint8 RGB。
+
+    这是实机唯一抓图入口：矩形原样交给后端 ``BitBlt``，不先抓全屏也不裁显示器。
+    返回数组是新分配的、C 连续的 RGB（不是下一帧会被覆盖的屏幕缓冲，也不是 BGRA）。
+    ``timings`` 给出时填入 ``grab``（抓取）与 ``convert``（通道重排 + 复制）毫秒耗时。
+    """
+    grabber = region_grabber()
+    started = time.perf_counter()
+    raw = grabber.grab_bgra(left, top, width, height)
+    grabbed = time.perf_counter()
+    # ``raw[:, :, 2::-1]`` 是 BGRA 里的 BGR 反序（→RGB）；ascontiguousarray 强制复制，
+    # 既不与 mss 的内部缓冲共享，也不是负步长视图。
+    rgb = np.ascontiguousarray(raw[:, :, 2::-1])
+    finished = time.perf_counter()
+    if timings is not None:
+        timings["grab"] = round((grabbed - started) * 1000.0, 3)
+        timings["convert"] = round((finished - grabbed) * 1000.0, 3)
+    return rgb
+
+
+def grab_stats() -> dict:
+    """进程累计的区域抓图统计（次数、按尺寸计数、句柄重建/失败、线程数）。"""
+    with _STAT_LOCK:
+        return {
+            "grabs": _STATS["grabs"],
+            "rebuilds": _STATS["rebuilds"],
+            "failures": _STATS["failures"],
+            "threads": len(_GRABBERS),
+            "sizes": dict(_STATS["sizes"]),
+            "backend": "mss:bitblt",
+        }
+
+
+def reset_grab_stats() -> None:
+    """把累计统计归零（测试与会话起止对比用；不影响句柄）。"""
+    with _STAT_LOCK:
+        _STATS.update({"grabs": 0, "rebuilds": 0, "failures": 0, "sizes": {}})
+
+
 def capture_client(info: WindowInfo, *, focus: bool = True, settle: float = 0.25) -> np.ndarray:
     """抓取窗口客户区的屏幕像素，返回 ``(H, W, 3)`` 的 uint8 RGB 数组。
 
@@ -488,10 +672,10 @@ def capture_client(info: WindowInfo, *, focus: bool = True, settle: float = 0.25
     width, height = current.client_size
     if width <= 0 or height <= 0:
         raise WindowError(f"客户区尺寸非法: {current.client_size}")
-    image = ImageGrab.grab(bbox=(x, y, x + width, y + height), all_screens=True).convert("RGB")
-    array = np.asarray(image, dtype=np.uint8)
-    if array.size == 0:
-        raise WindowError("抓取到空画面")
+    # 只请求客户区矩形：客户区大于屏幕时由 BitBlt 补黑（与旧的全屏拷贝再裁剪一致）。
+    array = grab_region(x, y, width, height)
+    if array.size == 0 or array.shape[:2] != (height, width):
+        raise WindowError(f"客户区抓取形状 {array.shape} 与客户区 {(height, width, 3)} 不一致")
     return array
 
 
@@ -502,13 +686,21 @@ def capture_canvas(
     offset: tuple[int, int] = (0, 0),
     focus: bool = True,
     settle: float = 0.25,
+    timings: dict | None = None,
 ) -> tuple[np.ndarray, CanvasGeometry]:
     """只抓“游戏画布”那一块屏幕像素，返回 ``(画面, 画布几何)``。
 
     画布尺寸来自标定（实测 1024×768）。抓帧前后各读一次窗口：几何按抓帧时的原点计算；
     客户区小于画布（被裁切）或画布越出虚拟屏幕（会补黑）都直接抛 :class:`WindowError`，
     不返回一半黑边/一半桌面的画面。
+
+    ``timings`` 给出时填入分段毫秒耗时（``settle`` 主动等待、``geometry`` 窗口几何核对、
+    ``grab`` 区域 BitBlt、``convert`` BGRA→RGB 复制、``region_w``/``region_h`` 底层请求的
+    矩形尺寸、``total``）。只用于性能日志，异常路径不回填。
     """
+    # 用 perf_counter：Windows 上 ``time.monotonic()`` 的分辨率只有 1/64 秒，
+    # 抓帧分段会被量化成 0 或 15.6 毫秒，测不出真实开销。
+    started = time.perf_counter()
     user32 = _user32()
     if focus and not bring_to_front(info):
         raise WindowError(
@@ -516,6 +708,7 @@ def capture_canvas(
             "请手动切到游戏窗口后重试，或用 --frame 载入已保存的 PNG。"
         )
     time.sleep(settle)
+    waited = time.perf_counter()
     current = _info_from_hwnd(user32, info.hwnd)
     geometry = canvas_geometry(current, canvas_size, offset=offset)
     if geometry.clipped:
@@ -528,14 +721,30 @@ def capture_canvas(
             f"画布 {geometry.screen_rect} 越出屏幕 {geometry.screen_bounds}；"
             "越界部分会被补黑，无法用于识别，请把窗口移回屏幕内"
         )
+    checked = time.perf_counter()
     left, top, right, bottom = geometry.screen_rect
-    image = ImageGrab.grab(bbox=(left, top, right, bottom), all_screens=True).convert("RGB")
-    array = np.asarray(image, dtype=np.uint8)
+    width, height = right - left, bottom - top
+    interval: dict = {}
+    array = grab_region(left, top, width, height, timings=interval)
     if array.size == 0:
         raise WindowError("抓取到空画面")
     expected = (canvas_size[1], canvas_size[0], 3)
     if array.shape != expected:
         raise WindowError(f"画布抓取形状 {array.shape} 与画布 {expected} 不一致")
+    if timings is not None:
+        finished = time.perf_counter()
+        timings.update(
+            {
+                "settle": round((waited - started) * 1000.0, 3),
+                "geometry": round((checked - waited) * 1000.0, 3),
+                "grab": interval.get("grab", 0.0),
+                "convert": interval.get("convert", 0.0),
+                # 底层请求的区域（也是 BitBlt 的矩形）：尺寸恒定，值是抓图证据而非耗时。
+                "region_w": width,
+                "region_h": height,
+                "total": round((finished - started) * 1000.0, 3),
+            }
+        )
     return array, geometry
 
 
@@ -551,18 +760,25 @@ def load_frame(path: str | Path) -> np.ndarray:
 __all__ = [
     "CanvasGeometry",
     "PressTargetError",
+    "RegionGrabber",
     "WindowError",
     "WindowInfo",
     "bring_to_front",
     "canvas_geometry",
     "capture_canvas",
     "capture_client",
+    "close_region_grabber",
     "find_window",
     "foreground_hwnd",
+    "grab_region",
+    "grab_stats",
     "list_windows",
     "load_frame",
+    "region_grabber",
     "require_press_target",
+    "reset_grab_stats",
     "screen_bounds",
+    "validated_rect",
     "window_dpi",
     "window_from_point",
 ]

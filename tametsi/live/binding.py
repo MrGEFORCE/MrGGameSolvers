@@ -14,6 +14,7 @@
 
 from __future__ import annotations
 
+import os
 from typing import Callable
 
 import numpy as np
@@ -25,7 +26,13 @@ from .glyphs import GlyphStore
 from .identity import LevelIdentity, probe_frame, title_summary
 from .install import game_font
 from .run import LiveBackend, LiveSnapshot
-from .titlematch import scan_title
+from .titlematch import TitleScorer
+
+
+def title_reuse_enabled() -> bool:
+    """标题评分复用（阶段 3A）默认开启；``TAMETSI_TITLE_REUSE=0`` 可整段关掉。"""
+    value = os.environ.get("TAMETSI_TITLE_REUSE", "1").strip().lower()
+    return value not in ("0", "false", "no", "off")
 
 
 def make_title_probe(
@@ -33,23 +40,41 @@ def make_title_probe(
     game_dir=None,
     catalog: LayoutCatalog | None = None,
     limit: int = 5,
+    reuse: bool | None = None,
+    cache_size: int = 4,
+    kind: str | None = None,
+    lenient: bool = False,
 ) -> Callable[[np.ndarray], dict] | None:
-    """按当前关卡目录构造标题探针；目录为空或没有游戏字体时返回 ``None``。"""
+    """按当前关卡目录构造标题探针；目录为空或没有游戏字体时返回 ``None``。
+
+    ``reuse`` 默认读 ``TAMETSI_TITLE_REUSE``（默认开）：开启后每帧仍重新提取标题图案，
+    只有图案、字体文件、目录顺序与匹配参数都没变时才复用上一次的评分。``reuse=False``
+    与 :func:`tametsi.live.titlematch.scan_title` 一样每帧全量评分（对照基准）。
+
+    ``kind="extra"`` 只让额外关参与排名；``lenient=True`` 保留低分但达门槛的有序候选。
+    两者只用于阶段 4A 进入额外关后的试绑排序，**不改变**主线和运行中身份校验的阈值。
+    """
     try:
         catalog = catalog or LayoutCatalog(game_dir=game_dir)
     except Exception:  # noqa: BLE001 - 目录不可用只影响标题层
         return None
-    entries = tuple(catalog.entries)
+    entries = tuple(entry for entry in catalog.entries if kind is None or entry.kind == kind)
     if not entries:
         return None
     font = game_font(catalog.game_dir)
     if font is None:
         return None
-    font_path = str(font)
+    if reuse is None:
+        reuse = title_reuse_enabled()
 
-    def probe(frame: np.ndarray) -> dict:
-        return scan_title(frame, entries, font_path=font_path, limit=limit)
-
+    probe = TitleScorer(
+        entries,
+        font_path=str(font),
+        limit=limit,
+        size=cache_size,
+        reuse=reuse,
+        lenient=lenient,
+    )
     probe.catalog = catalog  # 供调用方打印目录信息（测试里可替换）
     return probe
 
@@ -213,4 +238,5 @@ __all__ = [
     "make_title_probe",
     "probe_frame",
     "save_binding_frame",
+    "title_reuse_enabled",
 ]

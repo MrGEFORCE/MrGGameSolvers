@@ -19,6 +19,7 @@ import time
 from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
+from typing import Sequence
 
 import numpy as np
 
@@ -29,10 +30,17 @@ from .calibration import Calibration
 from .glyphs import GlyphStore
 from .identity import LevelIdentity, check_title_only, probe_frame, title_summary
 from .input import InputError, send_click
-from .recognize import RecognitionError, TileReading, TileState, read_tile
+from .recognize import (
+    Recognition,
+    RecognitionError,
+    TileReading,
+    TileState,
+    read_tile,
+    same_frame_reading,
+)
 from .report import DEFAULT_OUTPUT_ROOT, AnalysisResult, analyze, write_report
 from .theme import DEFAULT_THEME, Theme
-from .victory import victory_visible
+from .victory import background_victory, victory_visible
 from .window import (
     CanvasGeometry,
     PressTargetError,
@@ -131,32 +139,61 @@ def _absorbed_observation(
     visible_flags,
     time_limit: float,
     confirmed_mines=frozenset(),
+    trace: dict | None = None,
+    explain: bool = False,
 ) -> tuple[Observation, RoundResult]:
     """把「求解器证明是雷、且画面上已经插旗」的格子并入 ``confirmed_mines`` 再重解。
 
     单步命令每次都从画面重建观察，这条规则让上一轮插的旗在下一轮被认作已确认的雷，
     否则求解器会把同一格再判一次插旗。``confirmed_mines`` 传入跨轮累计的结果，
     防止某一帧漏认旗时丢掉已经确认的雷。
+
+    收敛界：每一轮至少把一个可见旗并入 ``confirmed``，而 ``confirmed`` 只增不减且包含于
+    ``visible_flags``，所以最多 ``len(visible_flags)`` 轮就会没有新旗可并入（阶段 1 之前
+    硬编码 20，棋盘上旗多于 20 面时可能悄悄返回仍含「已插旗」动作的结果）。用尽界仍未
+    收敛时返回 ``ERROR`` 而不是伪完整结果，由调用方安全停下。
     """
     confirmed = set(observation.confirmed_mines) | set(confirmed_mines)
     observation = Observation(observation.open_clues, observation.clue_counts, frozenset(confirmed))
-    result = solve_round(topology, observation, time_limit=time_limit)
-    for _ in range(20):
+    # 自动路径保持旧调用签名（默认不记录解释），只有单步请求才带 explain。
+    extra = {"explain": True} if explain else {}
+    result = solve_round(topology, observation, time_limit=time_limit, **extra)
+    flags = set(visible_flags)
+    limit = len(flags) + 1
+    passes = 0
+    for _ in range(limit):
         if result.status is not RoundStatus.PROGRESS:
             break
         proven_flags = {
             action.tile_id
             for action in result.actions
-            if action.kind is ActionKind.FLAG and action.tile_id in visible_flags
+            if action.kind is ActionKind.FLAG and action.tile_id in flags
         }
         new = proven_flags - confirmed
         if not new:
             break
         confirmed |= new
+        passes += 1
         observation = Observation(
             observation.open_clues, observation.clue_counts, frozenset(confirmed)
         )
-        result = solve_round(topology, observation, time_limit=time_limit)
+        extra = {"explain": True} if explain else {}
+        result = solve_round(topology, observation, time_limit=time_limit, **extra)
+    else:
+        # 到界仍在每轮并入新旗：不可能收敛（理论上不会发生），如实报告未完成。
+        result = RoundResult(
+            RoundStatus.ERROR,
+            detail=f"可见旗重证在 {limit} 轮内未收敛，没有输出完整结果",
+        )
+    if trace is not None:
+        trace.update(
+            {
+                "absorb_passes": passes,
+                "absorb_limit": limit,
+                "visible_flags": len(flags),
+                "confirmed_mines": len(confirmed),
+            }
+        )
     return observation, result
 
 
@@ -286,6 +323,12 @@ class BatchProbe:
     capture_s: float = 0.0
     read_s: float = 0.0
     client_origin: tuple[int, int] | None = None
+    #: 这次探测抓到的那一帧裸画面（阶段 2B-3：标雷期间借它做提前识别）。
+    #: 不进 ``to_json``：它是像素，不是日志字段，也不该被序列化进事件或历史。
+    frame: np.ndarray | None = None
+    #: 阶段 2B-4：这次探测的分段耗时（互不重叠，合计等于 ``total``）。
+    #: 除了 ``background_fast`` 与 ``region`` 之外都是毫秒数。
+    timings: dict = field(default_factory=dict)
 
     def to_json(self) -> dict:
         return {
@@ -298,6 +341,7 @@ class BatchProbe:
             "capture_s": round(self.capture_s, 4),
             "read_s": round(self.read_s, 4),
             "client_origin": list(self.client_origin) if self.client_origin else None,
+            "timings": dict(self.timings) if self.timings else None,
         }
 
 
@@ -307,8 +351,14 @@ def solve_snapshot(
     *,
     time_limit: float = DEFAULT_TIME_LIMIT,
     confirmed_mines=frozenset(),
+    trace: dict | None = None,
+    explain: bool = False,
 ) -> tuple[Observation, RoundResult]:
-    """把一帧可信画面的观察与跨轮已确认雷合并后求解。"""
+    """把一帧可信画面的观察与跨轮已确认雷合并后求解。
+
+    ``trace`` 给出时填入可见旗重证轮数等诊断计数（性能日志用）；``explain=True`` 只在
+    单步请求时打开，让本轮求解顺带记录来源（阶段 2C）。
+    """
     topology = topology_from_puzzle(puzzle)
     return _absorbed_observation(
         topology,
@@ -316,6 +366,8 @@ def solve_snapshot(
         result.recognition.flags,
         time_limit,
         confirmed_mines,
+        trace,
+        explain,
     )
 
 
@@ -557,15 +609,102 @@ def preflight(
     canvas: CanvasGeometry | None = None,
     canvas_size: tuple[int, int] | None = None,
     canvas_offset: tuple[int, int] = (0, 0),
+    recognition: Recognition | None = None,
 ) -> tuple[list[PreflightCheck], WindowInfo | None, TileReading | None]:
     """点击前的全部核对；返回检查项、重新读取的窗口信息和目标格当前读数。
 
     阶段 13 起按**画布**核对：画布尺寸取自标定（默认 ``result.calibration.client_size``）。
     窗口移动只改变画布原点，这时用当前原点重算 ``plan.screen_point``（画布内坐标与画面
     内容都不变），并把重算写进检查项；客户区小于画布或画布越屏直接判失败。
+
+    阶段 2A：``recognition`` 必须是**这张 ``frame`` 的**识别结果（``AnalysisResult``
+    里的那一份）。给出时复用它的背景色与目标格读数，不再对同一帧重做全图
+    ``np.unique``；给出别的帧的识别结果则等于用错状态，调用方必须传 ``None``。
     """
+    checks, current, geometry = _window_checks(
+        puzzle,
+        result,
+        info,
+        canvas=canvas,
+        canvas_size=canvas_size,
+        canvas_offset=canvas_offset,
+    )
+    tail, reading = _plan_checks(
+        puzzle,
+        result,
+        plan,
+        current,
+        geometry,
+        frame,
+        theme=theme,
+        glyphs=glyphs,
+        canvas_size=canvas_size,
+        canvas_offset=canvas_offset,
+        recognition=recognition,
+    )
+    return checks + tail, current, reading
+
+
+def preflight_many(
+    puzzle: Puzzle,
+    result: AnalysisResult,
+    info: WindowInfo,
+    plans: Sequence[StepPlan],
+    frame: np.ndarray,
+    *,
+    theme: Theme = DEFAULT_THEME,
+    glyphs: GlyphStore | None = None,
+    canvas: CanvasGeometry | None = None,
+    canvas_size: tuple[int, int] | None = None,
+    canvas_offset: tuple[int, int] = (0, 0),
+    recognition: Recognition | None = None,
+) -> list[tuple[list[PreflightCheck], TileReading | None]]:
+    """同一帧上一批计划的预检：窗口级核对只做一次，逐目标只补目标格与落点。
+
+    与逐个调用 :func:`preflight` 的结果逐项等价（同一顺序、同样的检查名与文案），
+    区别只在于不再对每个目标重复 ``find_window`` / ``foreground_hwnd`` /
+    ``canvas_geometry``，也不重复计算全图背景色。不同帧必须分开调用。
+    """
+    checks, current, geometry = _window_checks(
+        puzzle,
+        result,
+        info,
+        canvas=canvas,
+        canvas_size=canvas_size,
+        canvas_offset=canvas_offset,
+    )
+    results: list[tuple[list[PreflightCheck], TileReading | None]] = []
+    for plan in plans:
+        tail, reading = _plan_checks(
+            puzzle,
+            result,
+            plan,
+            current,
+            geometry,
+            frame,
+            theme=theme,
+            glyphs=glyphs,
+            canvas_size=canvas_size,
+            canvas_offset=canvas_offset,
+            recognition=recognition,
+        )
+        results.append((list(checks) + tail, reading))
+    return results
+
+
+def _window_checks(
+    puzzle: Puzzle,
+    result: AnalysisResult,
+    info: WindowInfo,
+    *,
+    canvas: CanvasGeometry | None,
+    canvas_size: tuple[int, int] | None,
+    canvas_offset: tuple[int, int],
+) -> tuple[list[PreflightCheck], WindowInfo | None, CanvasGeometry | None]:
+    """与具体目标无关的那部分核对：窗口、进程、画布、前台、标定。"""
     checks: list[PreflightCheck] = []
     current: WindowInfo | None = None
+    geometry: CanvasGeometry | None = None
     size = tuple(int(v) for v in (canvas_size or result.calibration.client_size))
     try:
         current = find_window(hwnd=info.hwnd)
@@ -612,8 +751,6 @@ def preflight(
                     f"DPI {canvas.dpi} → {geometry.dpi}：显示缩放变化需要重新标定",
                 )
             )
-        # 窗口移动后按当前画布原点重算屏幕坐标；画布内坐标不变。
-        plan.screen_point = geometry.point(plan.client_point[0], plan.client_point[1])
         foreground = foreground_hwnd()
         checks.append(
             PreflightCheck("foreground", foreground == current.hwnd, f"前台窗口 {foreground}")
@@ -627,12 +764,44 @@ def preflight(
                 f"{calibration.puzzle_id} {tuple(calibration.client_size)}",
             )
         )
+    return checks, current, geometry
 
+
+def _plan_checks(
+    puzzle: Puzzle,
+    result: AnalysisResult,
+    plan: StepPlan,
+    current: WindowInfo | None,
+    geometry: CanvasGeometry | None,
+    frame: np.ndarray,
+    *,
+    theme: Theme,
+    glyphs: GlyphStore | None,
+    canvas_size: tuple[int, int] | None,
+    canvas_offset: tuple[int, int],
+    recognition: Recognition | None = None,
+) -> tuple[list[PreflightCheck], TileReading | None]:
+    """与某一个目标相关的核对：目标格读数、落点是否仍在画布内与屏幕换算。"""
+    checks: list[PreflightCheck] = []
+    size = tuple(int(v) for v in (canvas_size or result.calibration.client_size))
     reading: TileReading | None = None
+    if recognition is not None and result.frame is not frame:
+        # 识别结果不是这张帧的：宁可重算一遍，也不复用别的帧的读数与背景色。
+        recognition = None
+    reuse = same_frame_reading(recognition, result.calibration, theme, plan.tile_id)
     try:
-        reading = read_tile(
-            puzzle, frame, result.calibration, plan.tile_id, theme=theme, glyphs=glyphs
-        )
+        if reuse is not None:
+            reading = reuse
+        else:
+            reading = read_tile(
+                puzzle,
+                frame,
+                result.calibration,
+                plan.tile_id,
+                theme=theme,
+                glyphs=glyphs,
+                background=None if recognition is None else recognition.background,
+            )
     except RecognitionError as exc:
         checks.append(PreflightCheck("target_state", False, str(exc)))
     if reading is not None:
@@ -644,6 +813,10 @@ def preflight(
                 f"格子 {plan.tile_id} 当前 {reading.state.value}，动作 {plan.kind.value}",
             )
         )
+
+    if geometry is not None:
+        # 窗口移动后按当前画布原点重算屏幕坐标；画布内坐标不变。
+        plan.screen_point = geometry.point(plan.client_point[0], plan.client_point[1])
 
     width = int(size[0])
     height = int(size[1])
@@ -659,14 +832,14 @@ def preflight(
     )
     screen_ok = plan.screen_point is not None
     if screen_ok and current is not None:
-        geometry = canvas_geometry(current, size, offset=canvas_offset)
-        screen_ok = geometry.point(plan.client_point[0], plan.client_point[1]) == plan.screen_point
+        geometry_now = geometry or canvas_geometry(current, size, offset=canvas_offset)
+        screen_ok = geometry_now.point(plan.client_point[0], plan.client_point[1]) == plan.screen_point
         checks.append(
             PreflightCheck("screen_point", screen_ok, f"屏幕像素 {plan.screen_point}")
         )
     else:
         checks.append(PreflightCheck("screen_point", False, "缺少窗口位置，无法换算屏幕坐标"))
-    return checks, current, reading
+    return checks, reading
 
 
 # ---- 点击反馈 --------------------------------------------------------------
@@ -809,7 +982,7 @@ def await_feedback(
                 "window-changed", attempts, last_frame, last_reading, str(exc), started=started
             )
         capture_total += time.perf_counter() - capture_started
-        if victory_visible(frame):
+        if background_victory(frame, puzzle, calibration) or victory_visible(frame):
             return _feedback("victory", attempts, frame, None, "已检测到胜利画面",
                              capture_total, read_total, sleep_total, interval, started=started)
         read_started = time.perf_counter()
@@ -1257,6 +1430,9 @@ def execute_step(
         glyphs=glyphs,
         canvas=geometry,
         canvas_size=canvas_size,
+        recognition=(
+            verified_snapshot.recognition if verified_snapshot.frame is fresh else None
+        ),
     )
     report.checks = tuple(checks)
     if not all(check.ok for check in checks):
@@ -1444,6 +1620,7 @@ __all__ = [
     "plan_batch",
     "plan_step",
     "preflight",
+    "preflight_many",
     "solve_snapshot",
     "write_step_report",
 ]

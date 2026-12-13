@@ -169,6 +169,9 @@ class GlyphStore:
         self.templates: dict[str, list[GlyphTemplate]] = {
             label: list(items) for label, items in (templates or {}).items()
         }
+        #: 阶段 2B-2：模板内容每变一次就加一。逐格增量缓存把它编进键里，
+        #: 运行中补学模板（含原地平均）会让旧读数失效，不会继续沿用。
+        self.revision = 0
 
     def __len__(self) -> int:
         return sum(len(items) for items in self.templates.values())
@@ -182,6 +185,7 @@ class GlyphStore:
 
     def add_sample(self, label: str, canvas: np.ndarray) -> None:
         """把一次观测并入模板：足够接近就增量平均，否则另起一个模板。"""
+        self.revision += 1
         bucket = self.templates.setdefault(label, [])
         best = None
         best_score = -2.0
@@ -200,6 +204,25 @@ class GlyphStore:
             weakest = min(range(len(bucket)), key=lambda index: (bucket[index].samples, index))
             bucket.pop(weakest)
         bucket.append(GlyphTemplate(label=label, canvas=canvas.copy(), samples=1))
+
+    def snapshot(self) -> "GlyphStore":
+        """只读副本：容器、``samples`` 与 ``revision`` 都是新的，模板数组共用。
+
+        阶段 2B-3：后台预读线程不能和主线程共用一份可变字库。``add_sample`` 只会给
+        ``GlyphTemplate.canvas`` 重新绑定一个新数组（不原地改旧数组），所以共用数组是安全的：
+        后台要么读到旧数组，要么读到新数组，两种都是当时真实存在过的模板。
+        """
+        frozen = GlyphStore(
+            {
+                label: [
+                    GlyphTemplate(label=item.label, canvas=item.canvas, samples=item.samples)
+                    for item in items
+                ]
+                for label, items in self.templates.items()
+            }
+        )
+        frozen.revision = self.revision
+        return frozen
 
     def match(self, canvas: np.ndarray, *, threshold: float = MATCH_THRESHOLD) -> GlyphMatch:
         if not self.templates:

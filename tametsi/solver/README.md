@@ -18,7 +18,9 @@ python -m tametsi.solver replay "F:\game\steam\steamapps\common\Tametsi\puzzles\
 - `Observation.clue_counts` 映射当前已读到的线索 ID 到绝对雷数。每个数字包含该范围内已证实的雷。如果界面开启倒计数，识别适配器应先换算回绝对雷数。
 - `Observation.confirmed_mines` 收录有独立证据的雷。玩家旗标本身只作为界面操作状态。
 
-求解器先传播剩余雷数为零或等于未知格数的线索，再检查全盘约束一致性。有基础推导结果时即可返回一批动作。卡住时，求解器用多个可行雷图剔除仍可翻转的格子。剩余格子必须通过「存在一个不同取值」约束无解的检查，才能成为动作。停滞、矛盾、时限及后端错误均返回空动作。HiGHS 返回的雷图还会用整数约束复核。
+求解器先传播剩余雷数为零或等于未知格数的线索，再检查全盘约束一致性。传播之后**无论是否有收获**，都对残余整数约束继续做强制性证明（第二阶段的默认策略 `strategy="complete"`）：先用一次可行解做基线，再逐个未知变量排除「取值与基线相反」的可行解，剩下取值恒定的格子即为本轮动作。完整的含义是同一份公开观察下所有合法雷图中取值恒定的未知格都会输出，存在两种取值的格子不输出；没有被任何约束覆盖的自由格不会被某个可行解固定。旧行为保留为显式对照 `strategy="legacy"`（传播有动作就跳过强制性证明），只用于离线对照与历史轨迹复算。停滞、矛盾、时限及后端错误均返回空动作，绝不返回部分结果。HiGHS 返回的雷图还会用整数约束复核。
+
+`RoundResult` 同时带诊断计数（`propagation_actions`、`exact_actions`、`frontier_tiles`、`model_calls`）与分段毫秒耗时 `stages_ms`（`constraints / propagate / model_build / feasibility / forced`，各段互不重叠、可直接相加）。这些字段 `compare=False`，不影响同一观察的两次求解互相等值。同帧旧/新策略对照见 `python -m tametsi.live.bench`。
 
 ## 回放循环
 

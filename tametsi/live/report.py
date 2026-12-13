@@ -55,7 +55,7 @@ class AnalysisResult:
                 "source": self.frame_source,
                 "width": int(self.frame.shape[1]),
                 "height": int(self.frame.shape[0]),
-                "background": list(_background(self.frame)),
+                "background": list(_background(self.frame, self.recognition)),
             },
             "window": self.window.to_json() if self.window is not None else None,
             "puzzle": {
@@ -74,6 +74,10 @@ class AnalysisResult:
             "clue_counts": {key: reading.to_json() for key, reading in recognition.counts.items()},
             "review": [item.to_json() for item in recognition.review],
             "excluded": [item.to_json() for item in recognition.excluded],
+            # 阶段 2B-2：这一帧的逐格增量判定（没有走增量时不写，保持旧 reading.json 的形状）。
+            **({"incremental": recognition.incremental} if recognition.incremental else {}),
+            # 阶段 2B-3：这一帧采用了多少格提前识别的候选（没有候选时不写）。
+            **({"advance": recognition.advance} if recognition.advance else {}),
             "observation": {
                 "open_clues": {
                     tile_id: value for tile_id, value in sorted(observation.open_clues.items())
@@ -85,7 +89,10 @@ class AnalysisResult:
         }
 
 
-def _background(image: np.ndarray) -> tuple[int, int, int]:
+def _background(image: np.ndarray, recognition: Recognition | None = None) -> tuple[int, int, int]:
+    """画面主色：识别时已经算过就直接用，避免序列化时再跑一遍全图 ``np.unique``。"""
+    if recognition is not None and recognition.background is not None:
+        return recognition.background
     from .calibration import frame_background
 
     return frame_background(image)
@@ -143,9 +150,20 @@ def analyze(
     auto_calibrate: bool = True,
     frame_source: str = "",
     count_cache=None,
+    save_cache: bool = True,
     column_countdown: bool = False,
+    cache=None,
+    advance=None,
+    background_hint: tuple[int, int, int] | None = None,
+    background_probe: bool | None = None,
 ) -> AnalysisResult:
-    """标定（如需要）+ 识别，返回可序列化的结果。"""
+    """标定（如需要）+ 识别，返回可序列化的结果。
+
+    ``cache`` 是阶段 2B-2 的会话级逐格增量缓存；不给就整帧全读。
+    ``advance`` 是阶段 2B-3 的「标雷期间提前识别」候选；不给就不采用任何候选。
+    ``background_hint`` 是阶段 2B-4 的背景色候选（上一帧主色），严格过半才采信。
+    ``background_probe`` 是阶段 3A-B 的候选精确统计，只在严格过半没命中时尝试。
+    """
     if calibration is None:
         calibration = resolve_calibration(puzzle, image, auto=auto_calibrate, theme=theme)
     recognition = recognize(
@@ -155,7 +173,12 @@ def analyze(
         theme=theme,
         glyphs=glyphs,
         count_cache=count_cache,
+        save_cache=save_cache,
         column_countdown=column_countdown,
+        cache=cache,
+        advance=advance,
+        background_hint=background_hint,
+        background_probe=background_probe,
     )
     return AnalysisResult(
         puzzle=puzzle,

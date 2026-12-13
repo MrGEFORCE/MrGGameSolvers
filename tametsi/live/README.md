@@ -18,6 +18,8 @@ tametsi/live/
   glyphs.py       # 数字/问号模板：归一化、在线聚类、匹配、存取
   counts.py       # 界面「剩余雷数」→ 绝对雷数换算、干净开局计数缓存
   recognize.py    # 格子状态、格内数字、线索数值、颜色计数、待复核与扣下读数
+  incremental.py  # 阶段 2B-2：逐格增量识别（变化检测、抽检、作废与统计）
+  advance.py      # 阶段 2B-3：标雷期间提前识别（单在途后台预读、像素核对、取候选/取消）
   report.py       # 叠加图、reading.json、Observation、标定选择
   input.py        # 一次鼠标点击（左键翻格 / 右键插旗）；不负责移开光标
   timing.py       # 可调等待：定位、按键持续、点击后观察、反馈轮询、整帧等待
@@ -36,6 +38,10 @@ tametsi/live/
   test_titlematch.py # 竖排标题识别、无可读文字与缺字体回退
   test_identity.py # 阶段 10/11：标题冲突、退回菜单、线索/数字改写、瞬态不误报
   test_entry.py   # 阶段 11：CLI step/session/run 绑定冲突零派发、同关正常推进
+  test_incremental.py # 阶段 2B-2：逐格判定/抽检/开关/作废/日志/旧日志兼容
+  bench_incremental.py # 阶段 2B-2：真实有序帧序列回放（全读 vs 增量，含求解动作对照）
+  test_advance.py # 阶段 2B-3：预读/取消/迟到/等价性/门槛与日志
+  bench_advance.py # 阶段 2B-3：帧序列切成 (verify, source, tail) 三元组对照提前识别
   cli.py          # capture / calibrate / analyze / learn / compare / step / run / session / audit
 .local-data/      # 本机截图、标定、模板、计数缓存与输出（git 忽略）
 ```
@@ -46,7 +52,9 @@ tametsi/live/
 python -m pip install -r tametsi/live/requirements.txt
 ```
 
-`numpy`、`Pillow`、`scipy`；`tkinter` 仅用于可选的手工点选窗口（标准库自带）。
+`numpy`、`Pillow`、`scipy`、`mss`；`tkinter` 仅用于可选的手工点选窗口（标准库自带）。
+`mss` 是阶段 2B-4 之后实机抓帧的唯一后端：`window.capture_client` / `window.capture_canvas`
+都按目标矩形直接 `BitBlt`，不再使用 Pillow 的 `ImageGrab.grab(bbox=...)`（那会先抓整屏再裁剪）。
 
 ## 运行
 
@@ -207,6 +215,30 @@ py = offset_y + scale * sy
 （`seed_pairs`）、颜色计数读取框（`count_anchors`）与核对结果。窗口尺寸变化或换关后必须重新标定；
 `analyze` 发现尺寸不符会直接要求重校准。默认路径是
 `tametsi/live/.local-data/calibration/<关卡 ID>_<宽>x<高>.json`。
+
+## 区域抓图与背景统计（阶段 2B-4）
+
+实机抓帧只有一个入口 `window.grab_region(left, top, width, height)`：请求矩形原样交给 mss 的
+Windows 后端（BitBlt），不再经 `PIL.ImageGrab.grab(bbox=...)` 先抓整块虚拟桌面再裁剪。
+
+- `capture_client` 只用**当前**客户区原点与尺寸；`capture_canvas` 只用 `geometry.screen_rect`，
+  宽高按右减左、下减上。两者都在抓图前完成几何核对：客户区小于画布、画布越出虚拟屏幕、
+  尺寸非法时**不抓图**，直接抛 `WindowError`。
+- 句柄按线程各一份（`RegionGrabber`），只在创建它的线程抓图与释放；抓图失败先 `close()` 再抛
+  `WindowError`，下一次调用自动重建。返回数组是新分配的、C 连续的 `uint8 RGB`（BGRA 通道重排），
+  不与下一帧共享内存。
+- 失败不回退全屏：没有同矩形后端就直接停止派发。离线 PNG 与 GUI 自己渲染的导出不走这里。
+- `BatchProbe.timings` / 事件里的 `probe_ms` 把一次探测拆成互不重叠的 `check / settle / geometry /
+  grab / convert / recheck / victory / background / sample / classify / ocr / total`；`region` 是
+  底层请求的矩形尺寸，`fast` 表示背景快路是否命中（1/0）。`capture_s` / `read_s` 是同一段时间的
+  另一种切法，**不能与这些分段相加**。
+- 背景统计快路：`frame_background(image, candidate)` 先精确统计上一帧背景色在当前帧的像素数，
+  **严格过半**才直接返回（此时它必然是众数）；不过半就回落原来的整帧打包 + `np.unique`，
+  平票语义不变。GUI 用 `TAMETSI_BG_FAST=0`、CLI 用 `--no-background-fast` 只关这一项做同版
+  对照；区域抓图始终启用。
+- 只读基准：`python -m tametsi.live.bench_grab`（窗口客户区/画布各 N 次）或
+  `--rect L,T,W,H`（窗口最小化时测同尺寸区域）、`--frame F.png`（离线测背景快路）。
+  整局收益仍看 F9 日志里的 `probe.*`、`batch.interval_median` 与 `batch.tail_confirm`。
 
 ## 识别口径
 
@@ -1474,7 +1506,7 @@ python tametsi\live\.local-data\stage13_proto\cl4_batch.py tametsi\live\.local-d
   预览 `reveal 47`（(1709,702)）并确认 `value=3`。
 - CL4 一批 9 个动作全部确认，相邻按下间隔中位 78 ms、P95 78 ms、最小 63 ms。
 - 高 DPI（本机 96/1.00）、全屏（`config.txt fullscreen=false`）、`column countdown` 与
-  `revealed tile countdown` 均为未实测项，原因与复现路径写在 `ROADMAP.md` 阶段 13 验收。
+  `revealed tile countdown` 均为未实测项，原因与复现路径写在 [第一轮路线图](../docs/ROADMAP.md) 阶段 13 验收。
 
 ## 阶段 14：按下前的目标坐标锁定
 
@@ -1499,6 +1531,623 @@ require_press_target(
 - 实机回放：`stage14_acceptance/press_guard/press_guard.json`（拦截 `send_click`，
   按下前把窗口移 (70,50)，守卫拒绝、零真实按键）；主窗口端到端见
   `stage14_acceptance/gui_main_window/summary.json`。
+
+## 第二轮阶段 1：完整推理、性能日志与离线基准
+
+### 完整推理（默认策略）
+
+`solve_round(..., strategy="complete")` 是默认路径：传播到稳定之后，**无论传播是否有收获**，
+都对残余整数约束继续做强制性证明（基线可行解 + 每个未知变量排除反例），再与传播结果合并、
+去重、按拓扑顺序输出。换句话说，同一份公开观察下「在所有合法雷图中取值恒定」的格子都会输出；
+存在两种取值的格子不输出。没有约束覆盖的自由格不会被某个可行解固定。
+
+旧行为保留为显式离线对照 `strategy="legacy"`（传播有动作就跳过强制性证明），与线上阶段 0
+完全同一份实现，不复制求解器：
+
+```bash
+python -m tametsi.live.bench                       # 三个默认样本（缺哪个就标记跳过）
+python -m tametsi.live.bench --repeats 7           # 预热 1 次 + 重复 7 次
+python -m tametsi.live.bench --frame F.png --puzzle extra:X853
+python -m tametsi.live.bench --flags-as-mines      # 复现路线图的计时实验（非生产口径）
+python -m tametsi.live.bench --json                # 机器可读
+```
+
+同一帧只识别一次，两种策略吃同一份 `Observation`；`save=False`/`save_cache=False`，
+不写回任何标定、计数或模板缓存。本机（Python 3.12，numpy 1.26.4 / scipy 1.13.1，warmup 1 + 5 次）
+生产口径：
+
+| 保存帧 | 旧策略中位 | 完整策略中位（P95） | 动作数 | 说明 |
+| --- | ---: | ---: | ---: | --- |
+| Menger Sponge `extra:X853` | 2.4 ms | 26.9 ms（30.7） | 26 → 45 | 传播 26 + 证明 19，HiGHS 17 次 |
+| UFO `preset:31` | 0.9 ms | 8.2 ms（8.8） | 12 → 12 | 传播已完备，证明没有新增 |
+| Doughnut `preset:29`（待复核） | 1.0 ms | 2.5 ms（2.7） | 58 → 62 | 只作异常样本 |
+
+`--flags-as-mines`（把画面旗当已知雷，仅复现路线图数字）：Menger `3 → 22`、UFO `12 → 12`、
+Doughnut `10 → 10`，与路线图一致。Menger 的生产口径候选多出 19 个，是因为 23 面可见旗在
+生产路径上必须先证明（`--flags-as-mines` 直接当成已知雷），证明集合因此更大；这不是口径差异
+之外的额外推理。
+
+完整策略的分段（Menger，毫秒）：`constraints 0.09 / propagate 0.30 / model_build 0.51 /
+feasibility 1.66 / forced 24.22`——耗时几乎全在强制性证明（17 次 HiGHS 调用）。本阶段不做原生加速。
+
+### 性能日志（默认就在采，不需要改代码）
+
+GUI 按 F9 启动的那条 `StepController` 链路自己开日志，不要求另起 CLI：
+
+- 位置：`tametsi/live/.local-data/perf/<关卡 ID>/<开始时间>_<序号>.jsonl`，**每局一份**；
+  换关、停止、胜利、异常都会写下 `end` 行并强制落盘。
+- 关闭：环境变量 `TAMETSI_PERF=0`，或放一个 `tametsi/live/.local-data/perf/DISABLED` 文件。
+- 事件：`run`（一局开头，从这行起算 `t_ms`）、`round`（抓帧 → 识别 → 求解 → 计划 → 预检）、
+  `action`（批次里每个动作的处置与按下间隔）、`batch`（派发/批尾确认）、`pause`、`end`。
+- 不记录截图、雷位、完整路径、窗口标题或进程信息；写入失败只让日志自己降级，不影响停止与
+  点击前核对。同步写盘是缓冲的（满 8 条或隔 2 秒），只有停止/终局/换关强制刷盘。
+- 时钟：所有耗时都用 `time.perf_counter()`（`QueryPerformanceCounter`）。Windows 上
+  `time.monotonic()` 是 `GetTickCount64`，只有 1/64 秒分辨率，用它测 10 ms 级的抓帧、
+  识别与求解分段会被量化成 0 或 15.6 ms。
+
+汇总（按关卡给总时长、批次数、有效点击、每百个确认动作耗时、阶段 P50/P95 与主要瓶颈）：
+
+```bash
+python -m tametsi.live.perf                     # 读 tametsi/live/.local-data/perf/
+python -m tametsi.live.perf 路径/到/某一局.jsonl  # 只看一局
+python -m tametsi.live.perf --json              # 机器可读
+```
+
+示例（本机测试用的合成盘日志，只演示格式）：
+
+```
+关卡 synthetic（141 局，模式 {'auto': 56, 'execute': 25, 'manual': 60}）
+  总时长 0.7s | 轮次 38 | 批次 32 | 有效点击 24 | 已确认 20 | 跳过 0 | 未发 8
+  每 100 个已确认动作 3.3s（候选 76 / 计划 47）
+  阶段 P50/P95（毫秒，n=样本数；标注“嵌套”的重叠，不能相加）
+    round.capture                 10.0 /      10.0   n=38
+    round.wait                     0.0 /       0.0   n=38（嵌套）
+    round.recognize               10.0 /      10.0   n=38
+    round.solve                    0.1 /       0.1   n=38
+    round.plan                     0.0 /       0.1   n=38
+    round.preflight                0.0 /       0.0   n=38
+    batch.verify_capture          10.0 /      10.0   n=28
+    batch.after_capture           10.0 /      30.0   n=16
+    batch.tail_confirm             0.0 /      16.0   n=8
+  主要瓶颈：round.capture（P50 10.0ms，占整轮主阶段 50%）
+```
+
+`round.wait` 含在 `round.capture` 内、`batch.span` / `batch.interval_*` 含在批次里，
+所以标“嵌套”；主阶段之和没有覆盖整局（截图前后的用户等待、点击按压本身、界面刷新不在其中）。
+
+**跑 2–3 局后需要交回：** `tametsi/live/.local-data/perf/<关卡 ID>/` 下的全部 `*.jsonl`
+（或直接交 `python -m tametsi.live.perf --json` 的输出）。
+
+### 单步 / 自动 / 批次口径
+
+- `batch_size=0`（`fast` 预设与自动模式的默认）＝ 这一轮派发**本轮全部**已证明动作；
+  `--batch-size N` / `LiveOptions.batch_size` 仍是硬上限；单步始终 `limit=1`，只执行原预览中的一个动作。
+- 预览、执行、执行前重证、依据生成、历史复证都走同一份完整策略结果；界面仍展示同轮全部候选。
+- 可见旗重证循环的收敛界从硬编码 20 轮改为 `len(可见旗) + 1`，用尽界仍未收敛时报 `ERROR`
+  （不输出伪完整结果，也不发输入）。
+
+### 本阶段的已知限制
+
+- 跑 `tametsi/live` 的单元测试会往 `.local-data/perf/synthetic/` 写模拟局日志（已忽略、可整目录删除），
+  与真实关卡目录分开；它们只用于回归，不代表实机耗时。
+- `batch.tail_confirm` 与按压缩放间隔仍基于 `time.monotonic()`（与 `on_press` 的时间戳同源，
+  不能混用两种时钟），因此这两项的分辨率是 1/64 秒；其余分段都是 `perf_counter`。
+  **这条在 2A 已修**：按下时间戳、批尾确认、批内间隔都改走 `latency.now()`（`perf_counter`），
+  见下一节。
+- 日志只在本机：没有上传、没有汇总服务；切关时旧文件已收尾，但仍建议每轮实测后整理一次。
+
+## 第二轮阶段 2A：同帧复用、批量预检与首击链路日志
+
+### 同一帧只算一次背景色
+
+阶段 1 的 `read_tile` 在不传 `background` 时，**每一格**都会重做一遍全图 `np.unique`
+（`frame_background`）。预检、批内探测、点击后轮询都会走到这里，于是同一帧上 30 个目标格要算
+30 次背景色。2A 之后：
+
+- `Recognition.background` 记下这一帧的主色，`read_tile(..., background=...)` 直接吃这份结果。
+- `same_frame_reading(recognition, calibration, theme, tile_id)` 直接返回识别阶段已经算好的读数
+  （预检与批内探测用）。**跨帧、换主题、换标定一律返回 `None`**，调用方必须保证这份识别结果
+  来自自己手里的那张帧；`_plan_checks` 里还有一道 `result.frame is not frame` 的兜底。
+- 执行前新帧、最新观察重证、身份核对、位置与窗口检查、按下前焦点保护、批内目标检查、批尾确认
+  全部保留，没有被“省”掉。
+
+对照命令（三档读法吃同一帧，逐格校验读数一致）：
+
+```bash
+python -m tametsi.live.bench_read                      # Menger Sponge 前 30 格
+python -m tametsi.live.bench_read --tiles 60 --repeats 7
+python -m tametsi.live.bench_read --frame F.png --puzzle extra:X853
+python -m tametsi.live.bench_read --json
+```
+
+本机（Python 3.12，预热 1 次 + 重复 5 次，Menger Sponge 开局帧，前 30 格）：
+
+| 读法 | 合计中位 ms | 单格中位 ms | 单格 P95 ms |
+| --- | ---: | ---: | ---: |
+| 逐格重算背景（阶段 1） | 458.9 | 15.20 | 20.46 |
+| 复用同帧背景 | 30.5 | 0.71 | 2.65 |
+| 复用识别读数 | 0.1 | 0.00 | 0.00 |
+
+三档读出的状态、数值、文本、置信度、填充色、备注逐格相同；本帧背景色单独计算 13.3 ms。
+这只说明同一帧上单格复读的固定开销消失了，**不是整局加速比**。
+
+### 一批计划只做一次窗口核对
+
+`preflight_many(puzzle, result, info, plans, frame)` 把 `preflight` 拆成两段：窗口级核对
+（窗口/进程/画布/前台/标定，整批一次）与目标级核对（目标读数/click_point/screen_point，逐目标）。
+检查项、顺序、失败语义与逐个 `preflight` 逐项一致（`test_preflight` 有对照用例，并统计
+`find_window` 调用 1 次 vs 3 次）。`LiveBackend.preflight_many` 不存在时，session 自动退回逐个调用。
+
+### 首击链路：从计划到第一次按下
+
+统一用 `time.perf_counter()`（`QueryPerformanceCounter`）打点，一次点击的链路是：
+
+```
+plan → gui → paint → dispatch → apply → verify → identity → solve → planned
+     → preflight → probe → press → last → tail
+```
+
+| 标记 | 打点位置 | 含义 |
+| --- | --- | --- |
+| `plan` | `session._prepare_once` 返回前 | 计划已生成（含本轮预检） |
+| `gui` | `app._on_job_done` 的 `live-prepare` 分支 | GUI 线程收到计划 |
+| `paint` | `app._handle_plan` 更新完截图 | 画板**提交**重绘（不等于屏幕已呈现） |
+| `dispatch` | `app._run_auto_step` 入口 | 派发线程开始执行 |
+| `apply` | `run.apply()` 入口 | 进入执行阶段 |
+| `verify` / `identity` / `solve` / `planned` | `_apply_single` / `_apply_batch` | 执行前新帧、身份核对、重解、重建计划 |
+| `preflight` | 逐目标预检结束 | 目标读数、坐标、窗口都通过 |
+| `probe` | 第一格探测 | 首批点击前的目标格复读 |
+| `press` / `last` / `tail` | 首次按下 / 最后一次按下 / 批尾确认结束 | 真实按下与批尾 |
+
+日志 `batch` 事件里的 `latency` 就是相邻段的毫秒数与
+`plan_to_first_press` / `plan_to_first_probe` / `dispatch_to_first_press` / `preflight_to_first_press`；
+`marks_missing` 列出这一局没打到的标记（例如只有单步没有 `probe`）。单步与批次都会记录，
+未按下过的批次不进首击分布。
+
+汇总里首击分两种口径**分行显示**，不混算：
+
+- `计划到首击（实测）`：来自上面这些标记，只有 2A 之后的新日志才有。
+- `计划到首击（旧日志估算）`：`batch.t_ms − round.t_ms − span − tail_confirm`，`sent < 2` 的批次不计；
+  含 GUI 调度与日志开销，只能当区间参考。
+
+### 日志口径变化（读旧日志前必看）
+
+- `round.recognize.background` 在旧日志里恒为 0.006 ms：阶段 1 的计时器在 `frame_background`
+  **之后**才启动，那一次全图 `np.unique`（约 10–20 ms）既没进 `background` 也没进 `total`。
+  2A 把计时器移到它之前，所以新日志的 `recognize.total` 天然比旧日志大约 10–20 ms，不能直接
+  相减当回归。
+- `PERF_VERSION = 2`：`run` 行带版本；`action` / `batch` 事件带 `batch_id` / `round_id` /
+  `action_id`，`round` 行带 `round_id` / `snapshot_id`，可以稳定关联回业务对象。
+- 日志序号 `_perf_batch_seq` 与业务 `_batch_seq` 分离：**开不开日志，业务 ID 都一样**。
+- 胜利末批：`sent`（发出去几个）与逐动作 `confirmed`（确认了几个）分开统计，`end_reason` 记
+  `victory` / `confirmed` / `after-review` / 停止原因，不再把“末尾没逐个确认”当成漏点。
+- 停止/暂停时若还有在途批次，日志延后到批次收尾再 `close`，不丢在途数据。
+- `action` 事件里的按下时间戳从 `press_monotonic` 改名为 **`press_t`**（值是 `perf_counter`，
+  旧名会让人误以为可以减 `time.monotonic()`）；读旧轨迹时两个键都兼容。
+
+### 批尾冲突诊断
+
+末批两个动作都被确认、整帧却 `inconsistent` 时，日志多写一条 `conflict` 事件：
+`stage`（冲突出现在哪一步）、`first_stage` / `first_delta`、`current_stage` / `current_delta`
+（两帧各自差异分类的条数与样例，每类最多 40 项 + 总数）、`evidence_checks`、`clues` /
+`clue_samples`（涉及的线索 ID）、`hover_moved`、`retried`、`victory`、`entries`（涉及格与前后
+公开值）。不写截图、不写雷位、不自动重发点击，冲突也不会被静默吞掉。
+
+### 自动流程不解释、不复证
+
+`app._request_live_evidence()` 在 `auto_running` 时直接返回：自动运行不会再去生成解释或派 UI 复证
+任务。`end` 行的 `explain_calls` 会记这个数（自动流程应为 0），`test_perf` 有用例守着。
+
+### 复测步骤（需要你实机跑）
+
+1. 正常启动游戏、绑定、按 F9 自动跑**原来那三关**（X894 / X895 / X896 或同类的局）。
+2. 日志在 `tametsi/live/.local-data/perf/<关卡 ID>/<开始时间>_<序号>.jsonl`，每局一份。
+3. 交回这三份 jsonl，或直接给：
+
+```bash
+python -m tametsi.live.perf tametsi/live/.local-data/perf/X894 \
+    tametsi/live/.local-data/perf/X895 tametsi/live/.local-data/perf/X896
+```
+
+重点看两行：`计划到首击（实测）`的 P50/P95 是否低于基线 846 / 1578 ms，以及
+`round.preflight` / `batch.probe_read` / `round.recognize.total` 的变化。**没有实机数据之前，
+离线省时不能折算成整局提升。**
+
+## 第二轮阶段 2B-1：连续自动运行复用批尾快照
+
+### 为什么只打通这一个位置
+
+连续运行的每一轮本来要抓两张整帧：`prepare` 之前一张（规划用），批尾 `_confirm_batch` 的 `after`
+再一张（确认用）。批尾那张抓完、识别完、确认完就没有下一位使用者了，下一轮 `prepare` 又调
+`adapter.refresh()` 把它清掉。2B-1 只把这一处连起来：**上一批已确认的批尾帧，一次性借给下一轮规划**。
+
+像素和识别结果借过去，`Solution` 不借：命中复用时 `adapter.solution` 置空，`observe()` 照原流程重解，
+所以计划、预检、执行前新帧、身份核对、逐目标 probe、批尾确认、胜利判断一个都没少。
+
+### 谁开复用、谁不开
+
+| 入口 | carry | 说明 |
+| --- | --- | --- |
+| F9 连续运行（`app._auto_tick`） | 是（第 2 轮起） | `live.prepare(limit=None, carry=True)`；首轮走 `prepare_auto` 仍抓新帧 |
+| 手动预览（`act_prepare`） | 否 | `prepare(limit=1)`，先 `refresh()` 再抓 |
+| 单步 / 执行前重验 / probe / 批尾 / 重试 | 否 | 全部显式抓图，各自标了用途 |
+
+### 复用条件
+
+`LiveAdapter.carry_decision()` 按顺序判，任一不成立就抓新帧，并把这个原因记进 `reuse.reasons`：
+
+| 顺序 | 原因 | 含义 |
+| --- | --- | --- |
+| 1 | `no-tail` | 没有可借的批尾帧（首轮、或已被作废） |
+| 2 | `replaced` | 当前快照已不是那张批尾帧 |
+| 3 | `level-changed` | 换了关卡 |
+| 4 | `disabled` | `carry_tail` 关闭（回退开关） |
+| 5 | `stop:<code>` | 那一批带停止/未确认结论 |
+| 6 | `untrusted:<status>` | 批尾 `trusted=False` |
+| 7 | `conflict` | 批尾整帧冲突 |
+| 8 | `victory` | 已经到终局 |
+| 9 | `cancelled` | 已请求取消（作废未派发动作） |
+| 10 | `unknown-age` | 帧没有抓帧时刻（外部塞进来的快照） |
+| 11 | `stale` | 帧龄超过 `carry_max_age` |
+
+命中后**一次性消费**：同一张帧不会连着规划两轮。
+
+### 帧龄从「像素到手」算起
+
+`LiveSnapshot.captured_at` 记的是抓帧**完成**的时刻，不是识别结束的时刻。`carry_max_age`
+（默认 2.0 秒）从那一刻开始扣，所以「批尾识别 300 ms + 求解 + GUI 绘制 + 派发」这些都算在帧龄里。
+如果按「现在减识别耗时」算，识别越慢帧反而越显新鲜——那正好是复用最该失效的时候。
+
+### 复用帧照样要核对身份
+
+命中后先跑 `identity_stop()`（标题/结构/已翻格数字/稳定计数），不通过就**退回新抓帧**，让原流程按
+同样的规则处理（`reuse:miss identity:<code>`）。胜利帧在复用分支里也照常抛终局事件，不会被压掉。
+换句话说：复用是优化，不允许新增或吞掉任何停机路径。
+
+### 失效清单（触发即作废，不留到下一轮）
+
+`refresh()`、`request_stop()`、`pause()`（失焦/接管/异常/RESET）、`_end()`（终局、换关、错误）、
+关卡变化、快照被替换、取消请求、胜利。这些在日志里记成 `reuse.invalidations.<原因>`，常见键：
+`refresh` / `stop` / `pause:<code>` / `end:<code|status>`。
+
+### 日志新增字段
+
+- `round` 事件：`reused`（布尔）、`reuse`（命中时 `{hit, source_batch, age_ms}`，失效时
+  `{hit:false, reason}`）。**复用的这一轮 `ms.capture` / `ms.wait` / `ms.recognize` 写 `null`**，
+  既不重复计入上一帧的耗时，也不会把 0 混进分位数。
+- `end` 事件：`captures`（按用途的整帧抓图数，`plan/verify/tail/retry/final/bind`）、
+  `reuse`（`hits` / `misses` / `reasons` / `invalidations`）。汇总里的 `reused_rounds`
+  是读 `round.reused` 数出来的，不单独落一行。
+
+汇总里多三行：
+
+```
+  整帧抓图（按用途）：bind=1，plan=1，retry=1，tail=14，verify=14
+  复用批尾快照：命中 13 / 失效 1（复用率 93%，复用轮次 13）
+    失效原因：no-tail=1
+    被作废：pause:lost-focus=1
+```
+
+这是 14 轮的一局：`plan` 只剩首轮 1 张（复用后 14 轮共 2×14+1 = 29 张整帧，另有绑定帧与一次重试）。
+
+`复用批尾快照` 那一行只在有命中或失效时出现；关掉开关、或整局都是单步，就不会有这一行。
+旧 JSONL 里没有 `captures` / `reuse`，汇总照旧能读，不会凭空多出 0。
+
+### 抓图账目
+
+每轮整帧 = `plan` + `verify` + `tail` = 3 张，另有每动作一次裸抓 `probe`。开启复用后，第 2 轮起
+不再有 `plan`，于是 N 轮从 **3N** 变成 **2N+1**，probe 数不变。单元测试用假后端按
+`backend.capture` 调用数核过：单动作 4 轮 12 → 9，多动作 3 轮 9 → 7（外加 6 次 probe）；
+关掉开关就退回 3N，且动作、处置、终态与开启时逐项相同。
+
+### 回退
+
+- 只回退复用：`--no-reuse`（CLI）、`TimingConfig(carry_tail=False)`（代码）、或 GUI 里
+  `TAMETSI_REUSE=0`（`0/false/no/off` 都算关）。关掉后 `timings` 里 `carry_tail` 也被强制为
+  `False`，不会出现「显示开着、实际关了」。
+- 只回退日志：`TAMETSI_PERF=0`。
+- 其它一律不变：执行前新帧、身份核对、目标检查、焦点保护、批尾确认都走原路径。
+
+### 复测步骤
+
+1. 正常启动游戏、绑定，按 F9 跑原来那三关（X894 / X895 / X896 或同类局）。
+2. 跑完直接看：
+
+```bash
+python -m tametsi.live.perf tametsi/live/.local-data/perf/X894 \
+    tametsi/live/.local-data/perf/X895 tametsi/live/.local-data/perf/X896
+```
+
+3. 重点看三个数：`整帧抓图（按用途）` 里 `plan` 是否从「= 轮数」降到 **1**；`复用批尾快照`
+   的命中率；`失效原因` 里是不是 `stale` 占多数（占多数说明 `carry_max_age` 该调大，不是逻辑错）。
+4. 想看回退对照，同一关再跑一局加 `TAMETSI_REUSE=0`，比较动作序列与终态是否逐项相同。
+
+**没有实机数据之前，`2N+1` 的账目和复用率上限都不能当成实测收益。**
+
+## 第二轮阶段 2B-2：逐格增量识别
+
+### 什么变了、什么没变
+
+整帧识别里有两段重复劳动：每帧都给**每一格**重算多边形栅格化与内缩/描边环，再给**每一个
+已翻格**做一次字符模板匹配。2B-2 只在这两处省：
+
+- **几何只算一次**：栅格化、内缩区、描边环只依赖标定与主题，第一次算完按会话缓存，每帧仍然
+  读实际像素。
+- **读数只在输入确定未变时沿用**：上一帧整图留在缓存里，逐格比较**取样窗口内的像素**；
+  逐字节相同、帧背景相同、标定/主题/字库/阈值未变、又不是上批点过的格，才沿用上一帧的
+  取样与读数。
+
+没变的是：批尾复用（2B-1）、执行前新抓图、身份校验、重解、按下前落点检查、逐目标 probe、
+批尾确认、胜利判定。HUD 计数、线索数值、窗口身份、胜利判定**始终取当前帧**。
+
+### 只沿用已翻开与已标雷格
+
+| 画面状态 | 处理 | 原因 |
+| --- | --- | --- |
+| `opened` | 可沿用（像素没变时） | 数字是画面事实，像素相同就是同一个数字 |
+| `flagged` | 可沿用（像素没变时） | 旗是画面状态；历史旗**不会**被当成已证实雷 |
+| `unopened` | 必须重读 | 它是下一步动作的候选，不能靠缓存 |
+| `question` | 必须重读 | 描边状态易变 |
+| `unreadable` | 必须重读 | 本来就不可信 |
+
+另有三条：上批**点过的格**下一帧强制重读；抽检帧整帧全读；缓存刚作废时（首帧、暂停恢复、
+换关…）整帧全读。
+
+### 为什么逐格比较就够
+
+`TileVisual` 与 `TileReading` 都是「该格取样窗口内的像素 + 主题 + 字库 + 阈值」的纯函数，
+窗口外的像素、HUD、线索、计数都不参与。所以窗口像素逐字节相同，取样与读数必然相同；
+反过来只要有一个字节不同就重读，**不做任何容差**。缓存键里还编进了关卡、画布尺寸、
+标定（scale/offset）、主题、字库（模板数/标签/样本数/补学次数）、匹配阈值与列倒计数口径。
+
+### 抽检与比对
+
+- `on`（默认）：每 5 帧整帧全读一次。全读结果与「本来会跳过的读数」逐格比；**状态、数字或
+  文本**不同就整帧转待复核（暂停派发、记录 `incremental-audit`）、作废缓存；只有填充色或
+  置信度不同则只计数，不影响派发。
+- `compare`：每帧都全读，但仍算出「本来会跳过谁」并比对，用来看增量模式在这盘棋上是否靠谱。
+  它不省时间，也不因为差异暂停（全读结果本身就是准的）。
+- `off`：每帧全读，等于没有本阶段。
+
+抽检间隔 `audit_every=0` 表示不抽检。
+
+### 失效清单
+
+暂停/失焦/恢复、停止、终局、换关、重标定、客户区尺寸或 DPI 变化、手动预览（`refresh`）、
+撤旗（单步与批次）、批尾冲突、整帧待复核（`needs-review` / `recalibrate`）、同关 RESET。
+日志记成 `incremental.invalidations.<原因>`。
+
+### 日志
+
+- `round.incremental`：`mode` / `full` / `reason`（`cold` / `audit` / `compare` / `disabled`）/
+  `reused` / `read` / `read_reasons` / `would_skip`，抽检帧另有 `audit`（核了几格、差几格、样例）。
+- `batch.verify_recognize_ms` / `after_recognize_ms`：执行前与批尾两帧的分段（背景 / 变化 /
+  取样 / 分类 / 计数 / 线索）；`batch.verify_incremental` / `after_incremental` 是对应的判定。
+- `end.incremental`：整局的沿用格数、整帧全读帧数、抽检次数与不一致格数、重读原因、作废原因、
+  缓存内存估算。
+- 分段计时新增 `change`（逐格比较），其余分段含义不变。
+
+汇总多一行：
+
+```
+  逐格增量识别：沿用 120 / 243 格（49%），整帧全读 2 / 14 帧（回退率 14%），模式 on=1
+    抽检 3 次，沿用与全读不一致 0 格
+    重读原因：changed=12，state:unopened=98，forced=30
+    缓存作废：pause:lost-focus=1
+```
+
+旧日志没有这些字段，汇总照旧能读，不会凭空多出 0。
+
+### 离线回放基准
+
+`bench_incremental` 按时间顺序重放一段真实帧序列，同一帧分别做全读与增量，逐格比读数、
+比 `Observation`、比求解动作，再报耗时。任何一处不一致退出码就非零——它首先是正确性检查。
+
+```bash
+python -m tametsi.live.bench_incremental                  # 默认 .local-data/stage12_acceptance/menger_run
+python -m tametsi.live.bench_incremental --audit-every 3
+python -m tametsi.live.bench_incremental --no-solve       # 只比识别
+python -m tametsi.live.bench_incremental --json
+```
+
+本机在 38 帧 Menger 序列（243 格）上的结果：整帧 P50 382.7 → 105.2 ms，取样 −74%、
+字符匹配 −87%，沿用 6144/9234 格（67%），抽检 6 次 0 格不一致，逐格读数、`Observation` 与
+求解动作全部一致。缓存内存约 7.6 MB/局。**这不是三关的实测收益**，见路线图的待测说明。
+
+### 开关与回退
+
+| 目的 | 做法 |
+| --- | --- |
+| 关掉增量（完整回退） | CLI `--no-incremental`、`TimingConfig(incremental_mode="off")`、GUI `TAMETSI_INCREMENTAL=0` |
+| 只做比对不省时 | `--incremental-compare` / `TAMETSI_INCREMENTAL=compare` |
+| 关掉抽检 | `audit_every=0` |
+
+关掉后每帧整帧全读，其余流程与 2B-1 完全一致；2B-1 的 `TAMETSI_REUSE` 与这里互不影响。
+
+### 复测步骤
+
+1. 照常 F9 跑原来三关。
+2. `python -m tametsi.live.perf tametsi/live/.local-data/perf/X894 tametsi/live/.local-data/perf/X895 tametsi/live/.local-data/perf/X896`
+3. 看三处：`逐格增量识别` 的沿用比例与整帧全读帧数；`batch.verify_recognize_ms` /
+   `after_recognize_ms` 的分段；`round.verify_recognize` / `after_recognize` 的 P50/P95 与整局秒数。
+4. 抽检不一致格数只要不是 0，先按 `incremental-audit` 暂停原因排查，不要继续跑。
+5. 想在同一关做对照：同一局加 `TAMETSI_INCREMENTAL=0` 再跑一次，比较动作序列与终态。
+
+## 第二轮阶段 2B-3：标雷期间提前识别
+
+### 什么变了
+
+一批动作严格「先翻开、再标雷」（`plan_batch` 先 UNFLAG、再 REVEAL、最后 FLAG）。所以
+**首个标雷动作按下前的那一帧**里，本批的翻开都已经按下，之后要变的只有旗子。标雷本身
+还要花几百毫秒到几秒（每次右键之间还有节拍）。2B-3 把「非红格的取样 + 分类 + 数字识别」
+塞进这段空档：末击之后只需要读本批红格、HUD 与计数。
+
+没变的是：批尾复用（2B-1）、逐格增量识别与抽检（2B-2）、执行前新抓图、身份校验、重解、
+按下前落点检查、逐目标 probe、批尾确认、胜利判定。**没有**并发调用求解器。
+
+### 只借批内已经抓过的帧
+
+源帧就是首个标雷 probe 抓到的那一帧，**不额外抓图**（日志里 `extra_captures` 必须是 0）。
+它被包成只读视图交给后台；后台最多一个在途任务，忙就直接放弃本批。
+
+### 后台只读非红格
+
+`read_tiles_only` 和整帧识别共用 `scan_tile` 这一份解释逻辑（状态分类 + 字符匹配 + 复核项），
+所以候选与最终帧的读数不会因为实现分叉而不同。它明显**不读**：
+
+- HUD 与界面剩余数（标雷期间还在逐个下降，读了也白读）；
+- 线索与计数（留给最终帧）；
+- 胜利判定（照旧由批尾帧判定）；
+- 本批红格（标雷目标：正是这段时间会变的格子）。
+
+字库用 `GlyphStore.snapshot()` 的只读副本，几何缓存后台自己一份，不碰正式 `FrameCache`、
+计数缓存、证明、历史、GUI 与业务日志。
+
+### 末击后逐格核对
+
+候选可用的唯一条件是「同一格、同一取样窗口、像素逐字节相同」。所以批尾帧到手后：
+
+| 情况 | 处理 |
+| --- | --- |
+| 窗口像素逐字节相同 | 直接用候选的取样与读数 |
+| 有一个字节不同（悬停、连开、最后一次翻开未生效） | 重读那一格 |
+| 整帧背景变了（胜利白底、换关） | 整批拒绝 |
+| 抽检帧 / `compare` 帧 | 整批拒绝（必须整帧全读，否则抽检没意义） |
+| 批次键不符（迟到）、已取消、出错、画布尺寸变了 | 整批拒绝 |
+
+被拒绝不影响正确性：末击后就是原来的整帧识别。
+
+### 门槛
+
+`advance_min_flags`（默认 5）：本批剩余旗数少于它就根本不提交。理由是重叠窗口——后台
+预读中位约 362 ms，而真实批次每面旗之间约 60~90 ms，5 面旗才够把一次预读藏进去。
+
+`advance_wait`（默认 0.02 秒）：取候选最多等多久。它发生在**所有点击都完成之后**，
+所以绝不会阻塞点击；等不到就直接回退。
+
+### 日志
+
+- `batch.advance`：`submitted` / `detail`（未提交与放弃原因）/ `flags` / `candidates` /
+  `matched` / `mismatched` / `used` / `waited_ms` / `thread_ms` / `sample_ms` / `classify_ms` /
+  `source_ready`（源帧里最后一次翻开是否已生效）/ `extra_captures` / `declined`。
+- `end.advance`：整局的提交/完成/取消/迟到/出错、丢弃原因、命中格数、快照大小。
+- `batch.advance.*` 在汇总表里标为**嵌套**：后台耗时与点击重叠，不能与 `batch.*` 相加。
+
+汇总多一行：
+
+```
+  标雷期间提前识别：26 批参与，提交 26 / 完成 25 / 取消 1 / 迟到 0，沿用 4102 格（候选 4410，核对不符 308），额外抓图 0
+    源帧里最后一次翻开已生效 24 批 / 尚未生效 2 批（后者那一格末击后按像素重读，不影响正确性）
+```
+
+旧日志没有这些字段，汇总照旧能读。
+
+### 离线回放基准
+
+```bash
+python -m tametsi.live.bench_advance                    # 默认 menger_run
+python -m tametsi.live.bench_advance --no-solve
+python -m tametsi.live.bench_advance --json
+```
+
+它把帧序列切成 `(verify, source, tail)` 三元组（模拟一批动作的形状），两侧从同一份 verify
+缓存状态出发，比逐格读数、`Observation` 与求解动作，再报耗时。
+
+本机 36 个三元组（三次中位数）：批尾整帧识别 P50 124.5 → 108.8 ms，P95 218.1 → 171.4 ms；
+候选 8382 格、采用 7699 格（92%）；后台预读本身 P50 361.6 ms。逐格读数、`Observation` 与求解动作全部一致。
+**这不是三关的实测收益**。
+
+### 开关与回退
+
+| 目的 | 做法 |
+| --- | --- |
+| 关掉提前识别（完整回退） | CLI `--no-advance`、`TimingConfig(advance_mode="off")`、GUI `TAMETSI_ADVANCE=0` |
+| 只在更长的标雷窗口启动 | `--advance-min-flags N` |
+| 完全不等待 | `advance_wait=0` |
+
+关掉后批尾就是原来的整帧识别，其余流程与 2B-2 完全一致；2B-1 的 `TAMETSI_REUSE`、2B-2 的
+`TAMETSI_INCREMENTAL` 与这里互不影响。
+
+### 复测步骤
+
+1. 先跑关闭侧（`TAMETSI_ADVANCE=0`）三关，作为对照。
+2. 再跑开启侧（GUI 设置 `TAMETSI_ADVANCE=1`，CLI 加 `--advance`）同样三关。实机首次对比未见净收益，预读默认关闭。
+3. `python -m tametsi.live.perf` 看「标雷期间提前识别」行：沿用格数应与「批尾重读格 − 本批
+   目标格」大致相当；`额外抓图` 必须是 0；`核对不符` 出现是正常的，而它不该带来任何一次
+   `inconsistent`。
+4. 判据是**整局秒数下降**，不是批尾识别变快。若 `batch.interval_median` 或
+   `batch.probe_capture` 明显上升把收益吃掉，就默认关掉本阶段。
+
+## 第二轮阶段 2C：单步依据与约束视图
+
+实机单步（预览计划、执行一步）展示的来源来自**那一次求解本身**，不额外重算：
+
+- `solve_round(..., explain=True)` 顺带记录：原始约束（与 `constraint_catalog` 同 ID：
+  `adj:<格>` / `line:i` / `color:i` / `total`）、每轮传播的规则与扣除的已知格、整数模型的
+  实际变量/输入行、模型强制变量。传播到不动点后仍含未知格的零约束不会被删掉；被
+  `_reduce` 扣掉的已知雷只从覆盖集合里移除，不当作“已翻数字”。
+- 只有单步入口 `prepare(explain=True)` 会打开记录；自动运行保持 `False`，计划事件里
+  `recorded` 为 `None`，`explain_calls` 的自动计数应为 0（性能日志收尾时核对）。
+- `session.evidence()` / `gui.live.evidence_for_action()` 有记录时只用
+  `live/explain.py::recorded_view` 做格式转换：不求解、不做反向假设、不最小化、不调用
+  `verify_with_puzzle`。没有记录（旧计划、旧轨迹）时才回退到原来的完整依据与复证入口。
+- 侧栏“求解记录”分段：本轮动作（规则/触发约束/扣除已知）、传播推导（逐轮）、整数模型
+  （变量与输入行，明确不是最小必要集）、约束明细（原值、HUD 原始读数、已证实雷、已翻开、
+  未知格、剩余、覆盖）。精确推理依据里注明“模型范围”，不声称最小证明。
+- 默认棋盘只画本轮动作的绿色翻开/红色插旗；点击某条约束才用 `subset_highlight` 收窄到该
+  约束的目标、参与格与已知格，清除选择恢复本轮动作。长列表走树滚动，切换动作/重绑/RESET
+  会换掉旧内容，迟到的旧回调按 `current_action` 丢弃。
+
+## 第二轮阶段 3A：标题评分复用与精确背景统计
+
+两项优化独立开关、分别计时。**A 默认开启，B 默认关闭**：离线保存帧的严格过半全部命中，候选统计只有合成样本能证明收益，缺少 X894/X896 保存帧，按约定不默认启用。默认路径仍每帧重新抓图、重新识别并完整核对身份与结构。
+
+### A：同一标题图案复用评分
+
+- `titlematch.py` 把「提取」与「评分」拆开：`extract_title_pattern` 每帧仍按原顺序检查左侧/顶部区域、蓝色墨迹、旋转、裁剪与有效性；`_score_pattern` 只做目录评分。
+- `TitleScorer` 在 `make_title_probe` 的生命周期内维护最多 4 条缓存。键包含区域来源、图案形状、**完整字节**、字体路径、主/备用字体文件大小与 mtime、目录内容与顺序、候选上限和评分常量。只有这一帧最终进入匹配器的图案与前次逐字节相同才复用。
+- 命中时标题文字仍从**当前帧**提取，`score` 耗时为 0（旧评分耗时不记到新帧）；返回字典的 `timings` 里有 `extract` / `score` / `total`，`TitleScorer.stats` 里有请求/命中/失效原因。
+- 不复用身份结论：`LiveBackend.identity_check` 每次仍执行结构、线索/已翻格/数字核对。标题不可读时不会沿用上次成功结果。
+- 切换关卡、RESET、重绑、窗口变化、字体/目录变化都会换键或重建探针。返回的是深拷贝，调用方改写不会污染缓存。
+- `scan_title` 保留为无缓存基准；`TitleScorer(reuse=False)` 与它逐帧等价。
+
+开关与默认值：
+
+| 入口 | 默认 | 关闭对照 |
+| --- | --- | --- |
+| GUI | 开 | `TAMETSI_TITLE_REUSE=0` |
+| CLI `run` / `session` / `step` | 开 | `--no-title-reuse` |
+
+日志：round 事件新增 `ms.title_probe`（标题探针）、`ms.structure`（结构核对）与顶层 `title_cache`（本次 `hit` / `miss` + 失效原因）。`ms.title` 仍是两者合计，不能与两个分段相加。
+
+### B：背景不过半时的候选精确统计
+
+- 原有严格过半快路（2B-4）保留且先跑。没过半且 B 开启时：按步长 4 抽样推荐最多 7 种高频色，加上上一帧背景作候选；在当前帧对每个候选**精确计数**（int32 打包，候选去重）。
+- 只有「第一名严格领先其他所有候选」且「第一名严格大于未统计像素数之和」才采用；否则在已经打好的包上回落到 `np.unique`。平票仍取打包值最小者，返回值与原始统计完全一致。
+- 候选只用于加速，绝不直接采信上一帧背景或采样众数；候选缺失/过时、平票、密集灰度、悬停、白底胜利、RESET 与随机颜色都有单测。
+- 分项计时：`background_mode`（`majority` / `probe` / `probe-fallback` / `unique`）、`background_probe`（1/0）、`background_sample` / `background_pack` / `background_count`；`background` 仍是总耗时，不要与分项相加。
+
+开关与默认值：
+
+| 入口 | 默认 | 强制开启 / 关闭 |
+| --- | --- | --- |
+| GUI | `TimingConfig.background_probe`（当前 `False`） | `TAMETSI_BG_PROBE=1` / `0`（不设置则用默认值） |
+| CLI `run` / `session` | 同上 | `--background-probe` / `--no-background-probe` |
+
+### 离线基准与限制
+
+```
+python -m tametsi.live.bench_3a --repeats 5
+python -m tametsi.live.bench_3a --json
+```
+
+Menger 38 帧：旧版标题评分 P50 67.9 ms / P95 155.9 ms，A 复用后 P50 3.1 ms / P95 4.0 ms，预热后 190/190 命中，逐帧完整返回一致；冷启动首轮 38 帧里只有 2 帧真正评分。背景：UFO/Doughnut/Menger 保存帧的严格过半全部命中（12–17 ms → 约 1.2–1.8 ms），候选路径不会触发；合成 40/35/25 可证明帧 10.39 → 7.80 ms，40/40/20 平票回落 10.47 → 13.01 ms。
+
+**没有 X894 Satellite / X896 Weave 的离线保存帧**，两关的候选统计收益只能由 F9 同版本交替对照判断；离线差值不能推算整局秒数。本轮没有发送真实输入。
+
+回退：A 用 `TAMETSI_TITLE_REUSE=0` / `--no-title-reuse`；B 默认关闭，显式开启后才生效，`--no-background-probe` 或 `TAMETSI_BG_PROBE=0` 可关。整体回退按文件对比还原本轮改动，未提交。
+
+F9 复测：默认跑 X894/895/896，看 `round.title_cache` 命中率、`ms.title_probe` / `ms.structure` 与动作集合；再各做一次仅 A（`TAMETSI_TITLE_REUSE=0`）与仅 B（`TAMETSI_BG_PROBE=1`，重点 X894/X896）对照。若 B 的回落占多数且 `probe.total` / 整局秒数没有下降，保持默认关闭。任一抽检差异、`after-review`、`inconsistent` 先停下排查。
 
 ## 已知偏差与限制
 

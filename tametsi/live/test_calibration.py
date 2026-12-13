@@ -1,10 +1,11 @@
 import unittest
 from dataclasses import replace
+from unittest.mock import patch
 
 import numpy as np
 
 from ..pos_det import Puzzle, Tile
-from .calibration import CalibrationError, calibrate_auto
+from .calibration import CalibrationError, calibrate_auto, detect_flat_centers, recheck_centers
 from .recognize import TileState, classify_fill, recognize
 from .theme import DEFAULT_THEME
 
@@ -40,6 +41,23 @@ class FillCalibrationTests(unittest.TestCase):
         shifted = recognize(self.puzzle, np.roll(self.image, 6, axis=1), calibration, save_cache=False)
         self.assertEqual(shifted.status, "recalibrate")
 
+    def test_flat_center_rounding_requires_good_global_alignment(self):
+        calibration = calibrate_auto(self.puzzle, self.image)
+        centers = detect_flat_centers(self.image)
+        def check(offsets):
+            shifted = tuple(replace(item, center=(item.center[0] + dx, item.center[1]))
+                            for item, dx in zip(centers, offsets))
+            with patch("tametsi.live.calibration.detect_flat_centers", return_value=shifted), \
+                    patch("tametsi.live.calibration.detect_tile_centers", return_value=()):
+                return recheck_centers(calibration, self.puzzle, self.image)
+
+        report = check([2.2] + [0] * 11)
+        self.assertEqual(report["within_2px"], 11)
+        self.assertEqual(report["within_tolerance"], 12)
+        self.assertIsNone(check([2.6] + [0] * 11))
+        self.assertIsNone(check([2.2] * 12))
+        self.assertIsNone(check([2.2] + [1.2] * 11))
+
     def test_missing_tiles_still_rejected(self):
         self.image[30:62] = (20, 0, 35)
         with self.assertRaises(CalibrationError):
@@ -61,6 +79,9 @@ class FillCalibrationTests(unittest.TestCase):
         for fill, ring, state in (
             ((113, 105, 59), 0.18, TileState.OPENED),
             ((113, 105, 59), 0, TileState.UNOPENED),
+            ((238, 230, 184), 0.51, TileState.FLAGGED),
+            ((238, 230, 184), 0, TileState.UNOPENED),
+            ((234, 224, 0), 0.51, TileState.UNOPENED),
             ((234, 139, 37), 0.18, TileState.UNOPENED),
         ):
             self.assertEqual(classify_fill(fill, ring, 0, DEFAULT_THEME), state)

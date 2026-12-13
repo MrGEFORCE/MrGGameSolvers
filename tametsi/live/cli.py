@@ -72,7 +72,7 @@ from .step import (
     write_step_report,
 )
 from .timing import PRESETS, TimingConfig
-from .window import WindowError, WindowInfo, capture_canvas, capture_client, find_window, load_frame
+from .window import WindowError, WindowInfo, capture_canvas, capture_client, close_region_grabber, find_window, load_frame
 
 
 def _load_puzzle(path: str, *, include_answers: bool = False) -> Puzzle:
@@ -458,7 +458,10 @@ def _cmd_step(args: argparse.Namespace) -> int:
         locate_settle=args.locate_settle,
         after_settle=args.after_settle,
         out_dir=args.out,
-        title_probe=make_title_probe(game_dir=getattr(args, "game_dir", None)),
+        title_probe=make_title_probe(
+            game_dir=getattr(args, "game_dir", None),
+            reuse=False if getattr(args, "no_title_reuse", False) else None,
+        ),
     )
     _print_step(report)
     if report.ok:
@@ -662,6 +665,28 @@ def _timing_from_args(args: argparse.Namespace) -> TimingConfig:
     if getattr(args, "no_batch", False):
         overrides["batch_size"] = 1
         overrides["batch_interval"] = 0.0
+    if getattr(args, "no_reuse", False):
+        # 阶段 2B-1 的独立回退开关：关掉"复用上一批批尾快照"，其余流程不变。
+        overrides["carry_tail"] = False
+    if getattr(args, "no_incremental", False):
+        # 阶段 2B-2 的独立回退开关：每帧整帧全读，逐格缓存不再参与判定。
+        overrides["incremental_mode"] = "off"
+    elif getattr(args, "incremental_compare", False):
+        # 比对模式：照样全读，但把「本来会跳过的读数」与全读结果逐个比，差异进日志。
+        overrides["incremental_mode"] = "compare"
+    if getattr(args, "advance", False):
+        overrides["advance_mode"] = "on"
+    if getattr(args, "no_advance", False):
+        # 阶段 2B-3 的独立回退开关：不在标雷期间预读，末击后按原流程整帧识别。
+        overrides["advance_mode"] = "off"
+    if getattr(args, "advance_min_flags", None) is not None:
+        overrides["advance_min_flags"] = max(1, int(args.advance_min_flags))
+    if getattr(args, "no_background_fast", False):
+        # 阶段 2B-4：只关背景统计快路（区域截图始终启用），用于同版对照。
+        overrides["background_fast"] = False
+    if getattr(args, "background_probe", None) is not None:
+        # 阶段 3A-B：精确背景候选统计的独立开关（默认取 TimingConfig）。
+        overrides["background_probe"] = bool(args.background_probe)
     return preset.with_changes(**overrides)
 
 
@@ -716,7 +741,10 @@ def _cmd_run(args: argparse.Namespace) -> int:
     except (CalibrationError, ValueError) as exc:
         print(f"需要重新校准: {exc}", file=sys.stderr)
         return 3
-    title_probe = make_title_probe(game_dir=getattr(args, "game_dir", None))
+    title_probe = make_title_probe(
+        game_dir=getattr(args, "game_dir", None),
+        reuse=False if getattr(args, "no_title_reuse", False) else None,
+    )
     try:
         backend, binding = bind_live_backend(
             puzzle,
@@ -892,7 +920,10 @@ def _cmd_session(args: argparse.Namespace) -> int:
     except (CalibrationError, ValueError) as exc:
         print(f"需要重新校准: {exc}", file=sys.stderr)
         return 3
-    title_probe = make_title_probe(game_dir=getattr(args, "game_dir", None))
+    title_probe = make_title_probe(
+        game_dir=getattr(args, "game_dir", None),
+        reuse=False if getattr(args, "no_title_reuse", False) else None,
+    )
     try:
         backend, binding = bind_live_backend(
             puzzle,
@@ -1210,7 +1241,7 @@ def _add_timing_args(parser: argparse.ArgumentParser) -> None:
         "--batch-size",
         dest="batch_size",
         type=int,
-        help="同一份证明快照最多连续派发多少个动作（1=单步；默认取 --preset）",
+        help="同一份证明快照最多连续派发多少个动作（0=本轮全部，1=单步；默认取 --preset）",
     )
     parser.add_argument(
         "--batch-interval",
@@ -1220,6 +1251,66 @@ def _add_timing_args(parser: argparse.ArgumentParser) -> None:
     )
     parser.add_argument(
         "--no-batch", action="store_true", help="关闭批量派发，退回一次一个动作"
+    )
+    parser.add_argument(
+        "--no-reuse",
+        action="store_true",
+        help="不复用上一批的批尾整帧（阶段 2B-1 回退开关；每轮重新抓帧识别）",
+    )
+    parser.add_argument(
+        "--no-incremental",
+        dest="no_incremental",
+        action="store_true",
+        help="关闭逐格增量识别（阶段 2B-2 回退开关；每帧整帧全读）",
+    )
+    parser.add_argument(
+        "--incremental-compare",
+        dest="incremental_compare",
+        action="store_true",
+        help="逐格增量比对模式：每帧仍全读，但算出「本来会跳过谁」并记录差异（诊断用）",
+    )
+    advance_group = parser.add_mutually_exclusive_group()
+    advance_group.add_argument(
+        "--advance", action="store_true", help="开启实验性标雷预读（默认关闭）"
+    )
+    advance_group.add_argument(
+        "--no-advance",
+        dest="no_advance",
+        action="store_true",
+        help="关闭标雷期间提前识别（阶段 2B-3 回退开关；末击后按原流程整帧识别）",
+    )
+    parser.add_argument(
+        "--advance-min-flags",
+        dest="advance_min_flags",
+        type=int,
+        default=None,
+        help="本批至少还剩多少面旗才启动提前识别（默认 5）",
+    )
+    parser.add_argument(
+        "--no-background-fast",
+        dest="no_background_fast",
+        action="store_true",
+        help="只关背景统计快路（阶段 2B-4 对照开关；区域抓图始终启用）",
+    )
+    parser.add_argument(
+        "--no-title-reuse",
+        dest="no_title_reuse",
+        action="store_true",
+        help="关闭标题评分复用（阶段 3A 对照开关；每帧仍完整提取并评分）",
+    )
+    parser.add_argument(
+        "--background-probe",
+        dest="background_probe",
+        action="store_true",
+        default=None,
+        help="开启精确背景候选统计（阶段 3A-B；默认见 TimingConfig）",
+    )
+    parser.add_argument(
+        "--no-background-probe",
+        dest="background_probe",
+        action="store_false",
+        default=None,
+        help="关闭精确背景候选统计（阶段 3A-B 对照开关）",
     )
 
 
@@ -1286,6 +1377,12 @@ def build_parser() -> argparse.ArgumentParser:
     step.add_argument("--glyphs", help="字符模板目录")
     step.add_argument(
         "--game-dir", dest="game_dir", help="Tametsi 安装目录（标题识别与额外关卡目录）"
+    )
+    step.add_argument(
+        "--no-title-reuse",
+        dest="no_title_reuse",
+        action="store_true",
+        help="关闭标题评分复用（阶段 3A 对照开关）",
     )
     step.add_argument(
         "--execute", action="store_true", help="真正发送一次点击（默认只输出计划）"
@@ -1387,6 +1484,8 @@ def main(argv: list[str] | None = None) -> int:
     except PuzParseError as exc:
         print(f".puz 解析失败: {exc}", file=sys.stderr)
         return 1
+    finally:
+        close_region_grabber()
 
 
 if __name__ == "__main__":

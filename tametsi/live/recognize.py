@@ -21,7 +21,8 @@ from __future__ import annotations
 import math
 from dataclasses import dataclass, field, replace
 from enum import Enum
-from typing import Sequence
+from time import perf_counter
+from typing import Iterable, Sequence
 
 import numpy as np
 from PIL import Image
@@ -206,6 +207,19 @@ class Recognition:
     stats: dict = field(default_factory=dict)
     status: str = "ok"
     excluded: tuple[ReviewItem, ...] = ()
+    #: 识别分段耗时（毫秒）：``background`` / ``change`` / ``sample`` / ``classify`` /
+    #: ``clues`` / ``counts`` / ``total``。只用于性能日志，不参与任何判断。
+    timings: dict = field(default_factory=dict)
+    #: 这一帧的画面主色（``frame_background`` 的结果）。同一帧上的单格复读（预检、
+    #: 批内探测、点击后轮询）必须传回它，否则每次都会重做一遍全图 ``np.unique``。
+    #: 只有严格同一帧（同一标定、同一主题）才允许复用；跨帧一律重新计算。
+    background: tuple[int, int, int] | None = None
+    #: 阶段 2B-2：这一帧的逐格增量判定（模式、跳过/重读格数、原因、抽检结果）。
+    #: 空字典表示这一帧没有走增量（旧调用方或开关关闭）。
+    incremental: dict = field(default_factory=dict)
+    #: 阶段 2B-3：这一帧采用了多少格「标雷期间提前识别」的候选，以及拒绝的原因。
+    #: 空字典表示本帧没有候选（开关关闭、批次不满足条件或候选尚未就绪）。
+    advance: dict = field(default_factory=dict)
 
     @property
     def trusted(self) -> bool:
@@ -218,6 +232,45 @@ class Recognition:
             tile_id for tile_id, reading in self.tiles.items()
             if reading.state is TileState.FLAGGED
         )
+
+
+def same_frame_reading(
+    recognition: "Recognition | None",
+    calibration: Calibration,
+    theme: Theme,
+    tile_id: str,
+) -> TileReading | None:
+    """同一帧、同一标定与主题下，识别阶段已经算出的目标格读数。
+
+    预检与批内探测读的就是刚刚识别过的那一帧时，重算一遍像素只会得到同一个结果；
+    直接复用读数可以省掉 ``tile_visual`` 与模板匹配。**跨帧一律返回 ``None``**：
+    调用方必须保证 ``recognition`` 来自自己手里的那张 ``frame``。
+    """
+    if recognition is None:
+        return None
+    if recognition.theme != theme:
+        return None
+    if recognition.calibration is not calibration and recognition.calibration != calibration:
+        return None
+    return recognition.tiles.get(tile_id)
+
+
+class _StageTimer:
+    """识别分段计时（毫秒）。各段互不重叠，``finish`` 再补一个 ``total``。"""
+
+    def __init__(self) -> None:
+        self._started = perf_counter()
+        self._last = self._started
+        self.parts: dict[str, float] = {}
+
+    def lap(self, name: str) -> None:
+        now = perf_counter()
+        self.parts[name] = (now - self._last) * 1000.0
+        self._last = now
+
+    def finish(self) -> dict:
+        self.parts["total"] = (perf_counter() - self._started) * 1000.0
+        return {key: round(value, 3) for key, value in self.parts.items()}
 
 
 @dataclass(frozen=True)
@@ -237,58 +290,73 @@ class TileVisual:
     text: np.ndarray
 
 
+@dataclass(frozen=True)
+class TileGeometry:
+    """单个格子的**几何**取样结果：只依赖标定与主题，不依赖这一帧的像素。
+
+    阶段 2B-2 起按会话缓存：多边形栅格化、内缩与描边环都只算一次；每帧仍然读实际像素。
+    """
+
+    tile_id: str
+    window: tuple[int, int, int, int]
+    mask: np.ndarray
+    inner: np.ndarray
+    ring: np.ndarray
+
+
 # ---- 取样 ------------------------------------------------------------------
 
 
-def tile_visuals(
-    puzzle: Puzzle,
-    image: np.ndarray,
-    calibration: Calibration,
-    theme: Theme = DEFAULT_THEME,
-    background: tuple[int, int, int] | None = None,
-) -> dict[str, TileVisual]:
-    """对每个格子按多边形取内部区域，返回填充色、描边与文字掩膜。
+@dataclass(frozen=True)
+class TileHint:
+    """阶段 2B-3：一格的「取样 + 读数」候选，来自另一帧但像素逐字节相同。
 
-    ``background_fraction`` 表示内缩区域里背景色的占比（投影错位时会升高），
-    ``border_fraction`` 表示多边形边缘与填充色不同的像素占比（轮廓是否对得上画面边界）。
+    只有在**来源帧与最终帧的取样窗口像素完全一致**、且背景/标定/主题/字库/阈值都相同
+    时才可沿用；任何一项不满足都必须重读（见 :mod:`tametsi.live.advance`）。
     """
-    if background is None:
-        background = frame_background(image)
-    visuals: dict[str, TileVisual] = {}
-    for tile in puzzle.tiles:
-        visual = tile_visual(tile, image, calibration, theme, background)
-        if visual is not None:
-            visuals[tile.id] = visual
-    return visuals
+
+    visual: TileVisual
+    reading: TileReading
+
+    def to_json(self) -> dict:
+        return {"tile_id": self.reading.tile_id, "state": self.reading.state.value}
 
 
-def tile_visual(
+def tile_geometry(
     tile: Tile,
-    image: np.ndarray,
     calibration: Calibration,
+    shape: tuple[int, int],
     theme: Theme = DEFAULT_THEME,
-    background: tuple[int, int, int] | None = None,
-) -> TileVisual | None:
-    """单个格子的取样；投影完全落在客户区之外时返回 ``None``。"""
-    if background is None:
-        background = frame_background(image)
-    background_array = np.array(background, dtype=np.int16)
+) -> TileGeometry | None:
+    """只算几何：投影窗口、多边形掩膜、内缩区与描边环（与像素无关）。"""
     polygon = calibration.tile_polygon(tile)
-    window = polygon_window(polygon, image.shape)
+    window = polygon_window(polygon, shape)
     if window is None:
         return None
     mask = rasterize(polygon, window)
     if mask.sum() < 12:
         return None
-    x0, y0, x1, y1 = window
-    sub = image[y0 : y1 + 1, x0 : x1 + 1]
-    sub_float = sub.astype(np.float32)
-    luminance = luma_array(sub_float)
-    fill = tuple(int(round(v)) for v in np.median(sub_float[mask], axis=0))
     inner = ndimage.binary_erosion(mask, iterations=theme.fill_inset_px)
     if inner.sum() < 12:
         inner = mask
     ring = mask & ~ndimage.binary_erosion(mask, iterations=3)
+    return TileGeometry(tile_id=tile.id, window=window, mask=mask, inner=inner, ring=ring)
+
+
+def visual_from_geometry(
+    geometry: TileGeometry,
+    image: np.ndarray,
+    background: tuple[int, int, int],
+    theme: Theme = DEFAULT_THEME,
+) -> TileVisual:
+    """按已有几何读这一帧的像素，得到填充色、白色占比、描边占比与文字掩膜。"""
+    background_array = np.array(background, dtype=np.int16)
+    mask, inner, ring = geometry.mask, geometry.inner, geometry.ring
+    x0, y0, x1, y1 = geometry.window
+    sub = image[y0 : y1 + 1, x0 : x1 + 1]
+    sub_float = sub.astype(np.float32)
+    luminance = luma_array(sub_float)
+    fill = tuple(int(round(v)) for v in np.median(sub_float[mask], axis=0))
     bright_ring = float((luminance[ring] > theme.ring_luma).mean()) if ring.any() else 0.0
     spread = sub_float.max(axis=2) - sub_float.min(axis=2)
     white = (luminance > 200.0) & (spread < 25.0)
@@ -314,8 +382,8 @@ def tile_visual(
                 text & core, structure=np.ones((3, 3), dtype=bool), mask=text
             )
     return TileVisual(
-        tile_id=tile.id,
-        window=window,
+        tile_id=geometry.tile_id,
+        window=geometry.window,
         mask=mask,
         inner=inner,
         luma=luminance,
@@ -328,12 +396,71 @@ def tile_visual(
     )
 
 
+def tile_visuals(
+    puzzle: Puzzle,
+    image: np.ndarray,
+    calibration: Calibration,
+    theme: Theme = DEFAULT_THEME,
+    background: tuple[int, int, int] | None = None,
+    *,
+    geometry: dict[str, TileGeometry] | None = None,
+    only: Iterable[str] | None = None,
+) -> dict[str, TileVisual]:
+    """对每个格子按多边形取内部区域，返回填充色、描边与文字掩膜。
+
+    ``background_fraction`` 表示内缩区域里背景色的占比（投影错位时会升高），
+    ``border_fraction`` 表示多边形边缘与填充色不同的像素占比（轮廓是否对得上画面边界）。
+
+    ``geometry`` 给一份会话级几何缓存（阶段 2B-2）：命中就不重算栅格化与腐蚀；
+    ``only`` 只对指定的格子取样（增量识别只重读变化/未知的格）。
+    """
+    if background is None:
+        background = frame_background(image)
+    wanted = None if only is None else {str(tile_id) for tile_id in only}
+    shape = (int(image.shape[0]), int(image.shape[1]))
+    visuals: dict[str, TileVisual] = {}
+    for tile in puzzle.tiles:
+        if wanted is not None and tile.id not in wanted:
+            continue
+        cached = None if geometry is None else geometry.get(tile.id)
+        if cached is None:
+            cached = tile_geometry(tile, calibration, shape, theme)
+            if cached is not None and geometry is not None:
+                geometry[tile.id] = cached
+        if cached is None:
+            continue
+        visuals[tile.id] = visual_from_geometry(cached, image, background, theme)
+    return visuals
+
+
+def tile_visual(
+    tile: Tile,
+    image: np.ndarray,
+    calibration: Calibration,
+    theme: Theme = DEFAULT_THEME,
+    background: tuple[int, int, int] | None = None,
+    *,
+    geometry: TileGeometry | None = None,
+) -> TileVisual | None:
+    """单个格子的取样；投影完全落在客户区之外时返回 ``None``。"""
+    if background is None:
+        background = frame_background(image)
+    if geometry is None:
+        geometry = tile_geometry(tile, calibration, image.shape[:2], theme)
+    if geometry is None:
+        return None
+    return visual_from_geometry(geometry, image, background, theme)
+
+
 # ---- 状态分类 --------------------------------------------------------------
 
 
 def classify_fill(fill, ring_fraction: float, white_fraction: float, theme: Theme) -> TileState:
     """按填充色亮度/色度、白色占比与描边亮度判断画面状态。"""
     if white_fraction >= theme.flag_white_fraction:
+        return TileState.FLAGGED
+    # 黄色邻域高亮会把白旗 (230,230,230) 染成浅黄，白色占比随之失效。
+    if ring_fraction > 0 and all(abs(int(v) - ref) <= 2 for v, ref in zip(fill, (238, 230, 184))):
         return TileState.FLAGGED
     # 已翻开的深灰格叠加黄色高亮后呈橄榄色，白色描边仍可见。
     # 仅匹配该混合色，避免把普通彩色未翻格当作空白 0。
@@ -416,6 +543,104 @@ def _read_tile(
     return TileReading(tile.id, TileState.OPENED, int(text), text, confidence, visual.fill)
 
 
+def scan_tile(
+    tile: Tile,
+    visual: TileVisual,
+    glyphs: GlyphStore,
+    threshold: float,
+    theme: Theme,
+) -> tuple[TileReading, list[ReviewItem], list[ReviewItem]]:
+    """把一格取样结果解释成读数（状态分类 + 字符匹配 + 复核项）。
+
+    整帧识别与「标雷期间提前识别」共用这一份解释逻辑：两条路径给出同一份读数，
+    不会因为实现分叉而在候选格和最终帧之间产生不同的分类或置信度。
+    """
+    if visual.background_fraction > 0.5:
+        reading = TileReading(
+            tile.id,
+            TileState.UNREADABLE,
+            note="格子投影大部分落在背景上，标定可能失效",
+            fill=visual.fill,
+        )
+        return reading, [ReviewItem("tile", tile.id, reading.note or "状态无法确认")], []
+    state = classify_fill(visual.fill, visual.ring_fraction, visual.white_fraction, theme)
+    reading = _read_tile(tile, visual, state, glyphs, threshold)
+    review: list[ReviewItem] = []
+    excluded: list[ReviewItem] = []
+    if reading.state is TileState.UNREADABLE:
+        review.append(ReviewItem("tile", tile.id, reading.note or "状态无法确认"))
+    elif (
+        reading.state is TileState.OPENED
+        and reading.text not in ("", "?")
+        and reading.confidence < reading.minimum_confidence
+    ):
+        reason = f"数字置信度偏低 {reading.confidence:.2f}（读成 {reading.text!r}）"
+        review.append(ReviewItem("tile", tile.id, reason))
+        excluded.append(ReviewItem("tile", tile.id, f"低置信读数 {reading.text!r} 未写入 Observation"))
+    return reading, review, excluded
+
+
+def read_tiles_only(
+    puzzle: Puzzle,
+    image: np.ndarray,
+    calibration: Calibration,
+    *,
+    theme: Theme | None = None,
+    glyphs: GlyphStore | None = None,
+    threshold: float = MATCH_THRESHOLD,
+    only: Iterable[str] | None = None,
+    background: tuple[int, int, int] | None = None,
+    geometry: dict | None = None,
+) -> tuple[dict[str, TileHint], dict]:
+    """只读格子，不读 HUD、计数与线索（阶段 2B-3 的后台预读入口）。
+
+    「只读格」是刻意的：标雷期间界面剩余数会逐个下降，HUD 与动态计数在那一刻还没有
+    定稿，提前读只会白读；线索与计数留给最终帧。返回 ``(候选, 诊断)``，候选只包含
+    **可以不带证据重读**的格：读不出来的格、背景命中的格、低置信数字与问号都不进候选。
+    """
+    theme = theme or DEFAULT_THEME
+    if glyphs is None:
+        glyphs = GlyphStore.load()
+    timer = _StageTimer()
+    if background is None:
+        background = frame_background(image)
+    timer.lap("background")
+    wanted = None if only is None else {str(tile_id) for tile_id in only}
+    visuals = tile_visuals(
+        puzzle, image, calibration, theme, background, geometry=geometry, only=wanted
+    )
+    timer.lap("sample")
+    hints: dict[str, TileHint] = {}
+    skipped: dict[str, str] = {}
+    for tile in puzzle.tiles:
+        if wanted is not None and tile.id not in wanted:
+            continue
+        visual = visuals.get(tile.id)
+        if visual is None:
+            skipped[tile.id] = "outside"
+            continue
+        reading, review, _excluded = scan_tile(tile, visual, glyphs, threshold, theme)
+        if reading.state is TileState.UNREADABLE:
+            skipped[tile.id] = "unreadable"
+            continue
+        if reading.state is TileState.QUESTION or reading.text == "?":
+            # 问号是玩家手动切换的中间态，画面证据最弱；不纳入候选，按原流程重读。
+            skipped[tile.id] = "question"
+            continue
+        if review:
+            skipped[tile.id] = "low-confidence"
+            continue
+        hints[tile.id] = TileHint(visual=visual, reading=reading)
+    timer.lap("classify")
+    diagnostics = {
+        "tiles": len(hints),
+        "skipped": skipped,
+        "timings": timer.finish(),
+        "background": background,
+    }
+    return hints, diagnostics
+
+
 def read_tile(
     puzzle: Puzzle,
     image: np.ndarray,
@@ -426,8 +651,22 @@ def read_tile(
     glyphs: GlyphStore | None = None,
     threshold: float = MATCH_THRESHOLD,
     background: tuple[int, int, int] | None = None,
+    background_hint: tuple[int, int, int] | None = None,
+    background_probe: bool | None = None,
+    timings: dict | None = None,
 ) -> TileReading:
-    """只读一个格子，用于点击后轮询目标格是否出现预期状态。"""
+    """只读一个格子，用于点击后轮询目标格是否出现预期状态。
+
+    ``background`` 是已经算好的整帧背景色时直接用，不再重算。
+
+    ``background_hint``（阶段 2B-4）是「上一帧的背景色」：只在没有 ``background`` 时用作
+    :func:`~tametsi.live.calibration.frame_background` 的候选，**严格过半才采信**，否则
+    仍按原算法整帧统计。``background_probe``（阶段 3A-B）在没过半时再做少量候选的精确
+    计数，能证明众数才采用；两者都只换同一份结果，省的是整帧打包排序。
+
+    ``timings`` 给出时填入分段毫秒耗时（``background`` / ``background_fast`` /
+    ``background_probe`` / ``sample`` / ``classify`` / ``ocr``）；只用于性能日志。
+    """
     theme = theme or DEFAULT_THEME
     tile = puzzle.tile_or_none(tile_id)
     if tile is None:
@@ -435,8 +674,14 @@ def read_tile(
     if glyphs is None:
         glyphs = GlyphStore.load()
     if background is None:
-        background = frame_background(image)
+        background = frame_background(
+            image, background_hint, timings=timings, probe=background_probe
+        )
+    started = perf_counter()
     visual = tile_visual(tile, image, calibration, theme, background)
+    sampled = perf_counter()
+    if timings is not None:
+        timings["sample"] = round((sampled - started) * 1000.0, 3)
     if visual is None:
         return TileReading(tile_id, TileState.UNREADABLE, note="格子投影落在客户区之外")
     if visual.background_fraction > 0.5:
@@ -447,7 +692,12 @@ def read_tile(
             fill=visual.fill,
         )
     state = classify_fill(visual.fill, visual.ring_fraction, visual.white_fraction, theme)
-    return _read_tile(tile, visual, state, glyphs, threshold)
+    classified = perf_counter()
+    reading = _read_tile(tile, visual, state, glyphs, threshold)
+    if timings is not None:
+        timings["classify"] = round((classified - sampled) * 1000.0, 3)
+        timings["ocr"] = round((perf_counter() - classified) * 1000.0, 3)
+    return reading
 
 
 # ---- 外围数值 --------------------------------------------------------------
@@ -1104,11 +1354,27 @@ def recognize(
     count_cache: CountCache | None = None,
     save_cache: bool = True,
     column_countdown: bool = False,
+    cache=None,
+    advance=None,
+    background_hint: tuple[int, int, int] | None = None,
+    background_probe: bool | None = None,
 ) -> Recognition:
     """识别一帧画面，返回格子/线索读数与可构造的 ``Observation``。
 
     计数在这里完成「界面剩余数 → 绝对雷数」换算；没有旗的画面会把读数写进
     ``count_cache``（默认路径），供同一关后续帧交叉核对。
+
+    ``cache`` 是阶段 2B-2 的会话级增量缓存（:class:`~tametsi.live.incremental.FrameCache`）：
+    给了就只在「这一格的取样像素、背景、主题、标定、字库、阈值都没变」时沿用上一帧的
+    读数，其余照常重读；不给就整帧全读（等同没有本阶段）。
+
+    ``advance`` 是阶段 2B-3 的「标雷期间提前识别」候选（:class:`~tametsi.live.advance.Harvest`）：
+    里面每一格的取样窗口像素都已与这一帧逐字节核过，因此直接采用其取样与读数；
+    抽检/比对帧与背景变化的帧一律拒绝候选，仍整帧全读。
+
+    ``background_hint`` 是阶段 2B-4 的背景色候选（通常是上一帧的主色）：严格过半才采信，
+    否则仍整帧统计；返回值与不传时完全一致。``background_probe`` 是阶段 3A-B 的少量候选
+    精确统计，只在严格过半没命中时尝试，证明不了众数就回落原算法。
     """
     theme = theme or DEFAULT_THEME
     if calibration.puzzle_id != puzzle.id:
@@ -1125,49 +1391,120 @@ def recognize(
     if count_cache is None:
         count_cache = CountCache.load(puzzle.id, size)
 
-    background = frame_background(image)
+    # 计时器必须在 ``frame_background`` 之前启动，否则 ``background`` 那一段恒为 0
+    # （全图 ``np.unique`` 是本函数最贵的一段，漏计会让整帧耗时看起来偏小）。
+    timer = _StageTimer()
+    # 阶段 2B-4：给了上一帧背景色就先用它做「严格过半」核对，命中就不必整帧打包排序。
+    # 阶段 3A-B：没过半时再用少量候选做精确统计（``background_probe``）。
+    background = frame_background(
+        image, background_hint, probe=background_probe
+    )
     background_luma = luma(background)
-    visuals = tile_visuals(puzzle, image, calibration, theme, background)
+    timer.lap("background")
+    # ---- 阶段 2B-2：先判「哪些格可以沿用上一帧」，再只对剩下的格取样 ----------
+    frame_plan = None
+    geometry = None
+    if cache is not None:
+        geometry = getattr(cache, "geometry", None)
+        frame_plan = cache.plan(
+            puzzle,
+            image,
+            calibration,
+            theme,
+            glyphs,
+            threshold,
+            background=background,
+            column_countdown=column_countdown,
+        )
+    timer.lap("change")
+    if frame_plan is not None and frame_plan.full:
+        # 抽检/比对/回退：整帧全读，但保留「本来会跳过的读数」用于逐个核对。
+        visuals = tile_visuals(puzzle, image, calibration, theme, background, geometry=geometry)
+    elif frame_plan is not None and frame_plan.reuse:
+        visuals = {tile_id: entry.visual for tile_id, entry in frame_plan.reuse.items()}
+        visuals.update(
+            tile_visuals(
+                puzzle,
+                image,
+                calibration,
+                theme,
+                background,
+                geometry=geometry,
+                only=frame_plan.reread,
+            )
+        )
+    else:
+        visuals = tile_visuals(puzzle, image, calibration, theme, background, geometry=geometry)
+    timer.lap("sample")
     review: list[ReviewItem] = []
     excluded: list[ReviewItem] = []
     tiles: dict[str, TileReading] = {}
     state_counts = {state.value: 0 for state in TileState}
+    reused = 0
+    # ---- 阶段 2B-3：标雷期间提前识别的候选 -----------------------------------
+    # 候选只在这一帧不要求全读时采用：抽检/比对帧必须整帧全读，否则抽检就失去意义。
+    advanced = 0
+    advance_note = ""
+    hints: dict[str, TileHint] = {}
+    if advance is not None:
+        if frame_plan is not None and frame_plan.full:
+            advance_note = "declined:full-frame"
+        elif getattr(advance, "background", None) is not None and tuple(
+            advance.background
+        ) != tuple(background):
+            # 整帧背景变了（例如胜利白底）：取样里的背景占比不再可比，候选一律作废。
+            advance_note = "declined:background"
+        elif getattr(advance, "puzzle_id", None) not in (None, puzzle.id):
+            advance_note = "declined:puzzle"
+        elif not getattr(advance, "hints", None):
+            advance_note = "empty"
+        else:
+            hints = {
+                tile_id: hint
+                for tile_id, hint in advance.hints.items()
+                if puzzle.tile_or_none(tile_id) is not None
+            }
 
     for tile in puzzle.tiles:
+        earlier = hints.get(tile.id)
+        if earlier is not None:
+            # 候选来自本批标雷期间的一帧，取样窗口在最终帧里逐字节相同（已核对），
+            # 因此取样与读数都可以直接采用；视觉结果一并放回 visuals，供边框/背景统计。
+            # 它比逐格缓存的上一帧更新，所以优先于缓存沿用。
+            visuals[tile.id] = earlier.visual
+            tiles[tile.id] = earlier.reading
+            state_counts[earlier.reading.state.value] += 1
+            advanced += 1
+            continue
+        replayed = None if frame_plan is None else frame_plan.reuse.get(tile.id)
+        if replayed is not None and not frame_plan.full:
+            # 像素、背景、主题、标定、字库、阈值全部未变：读数不可能变，直接沿用。
+            reading = replayed.reading
+            tiles[tile.id] = reading
+            state_counts[reading.state.value] += 1
+            reused += 1
+            continue
         visual = visuals.get(tile.id)
         if visual is None:
             tiles[tile.id] = TileReading(tile.id, TileState.UNREADABLE, note="格子投影落在客户区之外")
             review.append(ReviewItem("tile", tile.id, "格子投影落在客户区之外"))
             state_counts[TileState.UNREADABLE.value] += 1
             continue
-        if visual.background_fraction > 0.5:
-            tiles[tile.id] = TileReading(
-                tile.id,
-                TileState.UNREADABLE,
-                note="格子投影大部分落在背景上，标定可能失效",
-                fill=visual.fill,
-            )
-            state_counts[TileState.UNREADABLE.value] += 1
-            review.append(ReviewItem("tile", tile.id, "格子投影大部分落在背景上，标定可能失效"))
-            continue
-        state = classify_fill(visual.fill, visual.ring_fraction, visual.white_fraction, theme)
-        reading = _read_tile(tile, visual, state, glyphs, threshold)
+        reading, items, withheld = scan_tile(tile, visual, glyphs, threshold, theme)
         tiles[tile.id] = reading
         state_counts[reading.state.value] += 1
-        if reading.state is TileState.UNREADABLE:
-            review.append(ReviewItem("tile", tile.id, reading.note or "状态无法确认"))
-        elif (
-            reading.state is TileState.OPENED
-            and reading.text not in ("", "?")
-            and reading.confidence < reading.minimum_confidence
-        ):
-            reason = f"数字置信度偏低 {reading.confidence:.2f}（读成 {reading.text!r}）"
-            review.append(ReviewItem("tile", tile.id, reason))
-            excluded.append(ReviewItem("tile", tile.id, f"低置信读数 {reading.text!r} 未写入 Observation"))
+        review.extend(items)
+        excluded.extend(withheld)
+
+    advance_info: dict = {}
+    if advance is not None:
+        advance_info = {"used": advanced, "declined": advance_note or None}
+
 
     flagged = frozenset(
         tile_id for tile_id, reading in tiles.items() if reading.state is TileState.FLAGGED
     )
+    timer.lap("classify")
     scopes = topology_from_puzzle(puzzle).clue_scopes
     counts, count_layout = _read_counts(
         image,
@@ -1180,7 +1517,11 @@ def recognize(
         flagged=flagged,
         scopes=scopes,
         cached=dict(count_cache.counts),
-        visuals=visuals,
+        # 已插旗的窄格会把彩色边框与白色中心混成另一种色。只用未翻格
+        # 估计 HUD 色，整组都已确定时由 expected_keys 回退到布局声明。
+        visuals={key: visuals[key] for key, reading in tiles.items()
+                 if reading.state is TileState.UNOPENED and key in visuals}
+        if puzzle.color_groups else None,
     )
     for key, reading in counts.items():
         if reading.value is None:
@@ -1203,6 +1544,7 @@ def recognize(
             reason = f"计数读数置信度偏低 {reading.confidence:.2f}"
             review.append(ReviewItem("count", key, reason))
             excluded.append(ReviewItem("count", key, "低置信计数未写入 Observation"))
+    timer.lap("counts")
 
     clues: dict[str, ClueReading] = {}
     clue_fallback = False
@@ -1267,6 +1609,7 @@ def recognize(
             review.append(ReviewItem("clue", reading.key, f"线索读数置信度偏低 {reading.confidence:.2f}"))
             excluded.append(ReviewItem("clue", reading.key, "低置信线索未写入 Observation"))
 
+    timer.lap("clues")
     observation = _observation_from(tiles, clues, counts, excluded)
     tile_total = len(puzzle.tiles)
     unreadable = state_counts[TileState.UNREADABLE.value]
@@ -1304,6 +1647,47 @@ def recognize(
         review.append(ReviewItem("frame", "board", "超过一半格子无法确认，画面或标定可能不匹配"))
     elif review:
         status = "needs-review"
+
+    # ---- 阶段 2B-2：抽检比对与缓存提交 ---------------------------------------
+    incremental: dict = {}
+    if cache is not None and frame_plan is not None:
+        incremental = {
+            "mode": frame_plan.mode,
+            "full": bool(frame_plan.full),
+            "reason": frame_plan.reason or None,
+            "reused": 0 if frame_plan.full else reused,
+            "read": len(frame_plan.reread) if not frame_plan.full else len(tiles),
+            "read_reasons": frame_plan.read_reasons() if not frame_plan.full else {},
+            "would_skip": len(frame_plan.expected) if frame_plan.full else reused,
+        }
+        audit = None
+        if frame_plan.full and frame_plan.expected:
+            # 抽检/比对：把「本来会跳过」的读数与这一帧的全读结果逐个对。
+            audit = cache.audit_diff(frame_plan, tiles)
+            incremental["audit"] = audit
+            if audit["diff_tiles"] and status == "ok" and not (frame_plan.mode == "compare"):
+                # 全读结果本身是对的，继续派发也安全；但缓存已经证明会漂，
+                # 因此按整帧待复核处理：暂停、记录，并让缓存从下一帧重新累积。
+                samples = "、".join(str(item) for item in audit["diff_samples"][:5])
+                status = "needs-review"
+                review.append(
+                    ReviewItem(
+                        "frame",
+                        "incremental-audit",
+                        f"抽检发现 {audit['diff_tiles']} 格沿用结果与全读不一致（{samples}）；"
+                        "已改用全读，暂停派发",
+                    )
+                )
+        if frame_plan.mode != "off":
+            if status == "ok":
+                withheld = {
+                    item.id for item in review if item.kind == "tile"
+                } | {item.id for item in excluded if item.kind == "tile"}
+                keep = {tile_id for tile_id in tiles if tile_id not in withheld}
+                cache.commit(image, visuals, tiles, background=background, keep=keep)
+            else:
+                cache.invalidate(status)
+        timer.lap("cache")
 
     # 只有整帧可信、且画面上没有旗时，界面读数才等于绝对雷数，可以入缓存。
     if status == "ok" and not flagged:
@@ -1366,6 +1750,10 @@ def recognize(
         stats=stats,
         status=status,
         excluded=tuple(excluded),
+        timings=timer.finish(),
+        background=background,
+        incremental=incremental,
+        advance=advance_info,
     )
 
 
@@ -1534,6 +1922,8 @@ __all__ = [
     "Recognition",
     "RecognitionError",
     "ReviewItem",
+    "TileGeometry",
+    "TileHint",
     "TileReading",
     "TileState",
     "TileVisual",
@@ -1541,7 +1931,10 @@ __all__ = [
     "clue_glyph_groups",
     "learn_glyphs",
     "read_tile",
+    "read_tiles_only",
     "recognize",
+    "scan_tile",
+    "tile_geometry",
     "tile_visual",
     "tile_visuals",
 ]

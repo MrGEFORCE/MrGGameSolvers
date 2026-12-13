@@ -38,14 +38,14 @@ ROW_MAX_CHARS = 4
 ROW_MAX_ASPECT = 5.0
 ROW_MIN_HEIGHT_RATIO = 0.6
 # 色度（归一化 RGB）匹配阈值：紫色 92,0,156 画亮成 144,0,234 时距离约 0.03。
-COLOR_TOLERANCE = 0.16
+COLOR_TOLERANCE = 0.30
 COLOR_MARGIN = 0.06
 NEUTRAL_SPREAD = 30
 NEUTRAL_MIN_LUMA = 140
 # Tametsi 把总数右对齐到画布右侧 40px，普通行与角标行的顶部为 40px / 80px。
 # 给实际字形留余量，同时排除教程里棋盘下方的白字。
-TOTAL_RIGHT_INSET = 40
-TOTAL_RIGHT_TOLERANCE = 26
+HUD_RIGHT_INSET = 40
+HUD_RIGHT_TOLERANCE = 26
 TOTAL_MAX_TOP = 120
 
 
@@ -281,16 +281,18 @@ def _row_color(image: np.ndarray, row: list[tuple[int, int, int, int]], backgrou
 
 
 def _strip(puzzle: Puzzle, calibration: Calibration, image: np.ndarray) -> tuple[int, int, int, int]:
-    """棋盘的像素包围盒右侧到客户区右边缘。"""
+    """只搜索右上计数区，避免右下角音符与某个颜色组同时匹配。"""
     height, width = image.shape[:2]
+    # 首行可能因规则图标下移，各颜色行间隔约 40 px，预留字符高度和行距余量。
+    bottom = min(height * 2 // 3, TOTAL_MAX_TOP + CHAR_MAX_HEIGHT + 48 * len(puzzle.color_groups))
     right = 0.0
     for tile in puzzle.tiles:
         for x, _y in calibration.tile_polygon(tile):
             right = max(right, x)
     left = int(round(right)) + 4
     if left >= width - 8:
-        return (width, 0, width, height)
-    return (max(0, left), 0, width, height)
+        return (width, 0, width, bottom)
+    return (max(0, left), 0, width, bottom)
 
 
 def locate_hud(
@@ -328,6 +330,9 @@ def locate_hud(
     notes: list[str] = []
     for row in groups:
         bbox = _row_bbox(row)
+        # 白色和彩色计数共用右边界，棋盘旁边的斜线索不参与颜色匹配。
+        if abs(bbox[2] - (x1 - HUD_RIGHT_INSET)) > HUD_RIGHT_TOLERANCE:
+            continue
         height = bbox[3] - bbox[1] + 1
         width = bbox[2] - bbox[0] + 1
         if len(row) > ROW_MAX_CHARS or width > ROW_MAX_ASPECT * height:
@@ -338,9 +343,7 @@ def locate_hud(
             continue
         color = _row_color(image, row, background_luma)
         neutral = max(color) - min(color) <= NEUTRAL_SPREAD and max(color) >= NEUTRAL_MIN_LUMA
-        if neutral and (
-            bbox[1] > TOTAL_MAX_TOP or abs(bbox[2] - (x1 - TOTAL_RIGHT_INSET)) > TOTAL_RIGHT_TOLERANCE
-        ):
+        if neutral and bbox[1] > TOTAL_MAX_TOP:
             continue
         rows.append(
             HudRow(
@@ -350,6 +353,10 @@ def locate_hud(
                 kind="total" if neutral else "unknown",
             )
         )
+    # 彩色计数在总数下方。总数缺失时仍可读取颜色行，不猜测总数的位置。
+    totals = [row for row in rows if row.kind == "total"]
+    if len(totals) == 1:
+        rows = [row for row in rows if row.kind == "total" or row.bbox[1] > totals[0].bbox[3]]
     if not rows:
         return HudLayout(
             withheld={key: "棋盘右侧没有找到像计数行的一组数字" for key, _kind, _ in keys},

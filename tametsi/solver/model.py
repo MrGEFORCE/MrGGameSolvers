@@ -89,6 +89,47 @@ class RoundStatus(str, Enum):
 
 @dataclass(frozen=True)
 class RoundResult:
+    """一轮求解的结论，附带**不参与推理**的诊断计数（阶段 1 的性能日志用）。
+
+    诊断字段全部 ``compare=False``：同一观察的两次求解除耗时外完全相同，
+    既有的等值断言不受计时抖动影响。
+    """
+
     status: RoundStatus
     actions: tuple[Action, ...] = ()
     detail: str = ""
+    #: 分段耗时（毫秒，按发生顺序）。各阶段互不重叠，直接相加即本轮求解耗时。
+    stages: tuple[tuple[str, float], ...] = field(default=(), compare=False, repr=False)
+    #: 传播（不动点）直接推出的动作数。
+    propagation_actions: int = field(default=0, compare=False)
+    #: 强制性证明新增的动作数（完整策略下与传播动作合并去重后即为全部候选）。
+    exact_actions: int = field(default=0, compare=False)
+    #: 残余约束覆盖的未知格数（不在任何约束里的自由格不计入）。
+    frontier_tiles: int = field(default=0, compare=False)
+    #: 本轮 HiGHS 调用次数（含基线可行解与每一轮排除反例）。
+    model_calls: int = field(default=0, compare=False)
+    #: 阶段 2C：单步请求时的紧凑求解记录（来源约束、传播规则、模型行与强制变量）。
+    #: 默认 ``None``，自动流程不构建；不参与等值比较，也不含任何隐藏答案。
+    explain: dict | None = field(default=None, compare=False, repr=False)
+
+    def stage_ms(self, name: str) -> float | None:
+        """取某一分段的毫秒耗时；没有该阶段（例如传播后无残余约束）返回 ``None``。"""
+        for key, value in self.stages:
+            if key == name:
+                return value
+        return None
+
+    @property
+    def stages_ms(self) -> dict[str, float]:
+        return {key: round(value, 3) for key, value in self.stages}
+
+    @property
+    def diagnostics(self) -> dict:
+        """可直接并入 JSON 日志的诊断摘要。"""
+        return {
+            "propagation_actions": self.propagation_actions,
+            "exact_actions": self.exact_actions,
+            "frontier_tiles": self.frontier_tiles,
+            "model_calls": self.model_calls,
+            "stages_ms": self.stages_ms,
+        }

@@ -47,7 +47,12 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--hwnd", type=int, help="实机窗口句柄")
     parser.add_argument("--game-dir", help="Tametsi 安装目录；默认按进程/缓存/Steam 查找")
     parser.add_argument("--no-execute", action="store_true", help="实机只预览，禁止发送输入")
-    parser.add_argument("--batch-size", type=int, default=None, help="自动模式的批大小")
+    parser.add_argument(
+        "--batch-size",
+        type=int,
+        default=None,
+        help="自动模式的批大小（0=本轮全部已证明动作，1=单步，N=上限）",
+    )
     parser.add_argument("--list-windows", action="store_true", help="列出可见窗口后退出")
     return parser
 

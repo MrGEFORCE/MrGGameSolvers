@@ -73,7 +73,8 @@ def send_click(
 
     ``guard`` 是按下前的最后一道核对（前台窗口、落点处的接收窗口）；它抛异常时
     直接向上传播，**不发送任何按键**。``on_press`` 在实际发出“按下”事件的位置收到
-    一个 ``time.monotonic()`` 时间戳，批次执行据此统计真实的按下间隔。
+    一个 ``tametsi.live.latency.now()``（``perf_counter``）时间戳，批次执行据此统计
+    真实的按下间隔，并与计划、GUI、预检等标记在同一时钟上折算首击延迟。
     """
     if button not in _BUTTON_FLAGS:
         raise InputError(f"不支持的鼠标键 {button!r}")
@@ -100,7 +101,11 @@ def send_click(
         guard()
     if on_press is not None:
         # 与发出按下事件同处取样，保证批次间隔来自真实输入时刻。
-        on_press(time.monotonic())
+        # 阶段 2A：改用与计划/GUI/预检同一个高精度时钟（monotonic 在 Windows 上只有
+        # 1/64 秒分辨率，会把 60~80 毫秒的点击节拍量化成 62/78）。
+        from .latency import now as press_now
+
+        on_press(press_now())
     user32.mouse_event(down, 0, 0, 0, 0)
     time.sleep(hold)
     user32.mouse_event(up, 0, 0, 0, 0)

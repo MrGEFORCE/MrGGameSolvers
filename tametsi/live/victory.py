@@ -1,20 +1,7 @@
 """胜利画面识别。
 
-从游戏可执行文件里的绘制逻辑实测得到：局中背景填充 ``BGCOLOR=(20,0,35)``；
-一旦进入胜利状态 ``State.WON_GAME``，``Drawer.fillBG()`` 会改用
-``WIN_BG=(230,240,255)`` 填充整个客户区，并在右侧中部画一个半透明三角按钮
-（``drawWonButton``）。
-
-阶段 4 起同时要求两类证据，缺一不可：
-
-1. **背景**：客户区四角接近 ``WIN_BG`` 的占比与外圈边框带占比；
-2. **界面**：右侧中部三角按钮区域里的蓝色像素占比。
-
-只有背景达标、但整屏纯色（没有按钮）的画面会被判为非胜利——这条用于拒绝
-“纯 ``WIN_BG`` 截图/合成帧”；正常棋盘背景是 ``NORMAL_BG``，两项都不达标。
-被遮挡时按钮区域被覆盖，同样不会通过。
-
-只有达到阈值才报告“已确认胜利”；画面模糊、被遮挡或只是浅色主题都不会通过。
+局中背景为 NORMAL_BG，胜利后变为 WIN_BG。主线 100 和 Extra 行尾没有右侧箭头。
+已绑定关卡按格子多边形外的背景色判胜。无布局的独立探针保留箭头检查。
 """
 
 from __future__ import annotations
@@ -22,6 +9,7 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 
 import numpy as np
+from PIL import Image, ImageDraw
 
 WIN_BG = (230, 240, 255)
 NORMAL_BG = (20, 0, 35)
@@ -60,6 +48,34 @@ def _near_fraction(patch: np.ndarray, color: tuple[int, int, int], tolerance: in
 
 def _luma(rgb: tuple[float, float, float]) -> float:
     return 0.299 * rgb[0] + 0.587 * rgb[1] + 0.114 * rgb[2]
+
+
+def background_victory(frame: np.ndarray, puzzle, calibration) -> VictoryDetection | None:
+    """在已绑定画布上按棋盘外的背景色判胜，无需 OCR、HUD 或箭头。"""
+    # 先稀疏采样，普通深色帧不必绘制掩膜。用较小色差排除纯白和浅灰旗位。
+    step = 8
+    rgb = frame[::step, ::step, :3].astype(np.int16)
+    light = np.max(np.abs(rgb - np.asarray(WIN_BG, dtype=np.int16)), axis=2) <= 10
+    if light.sum() < 32:
+        return None
+    mask = Image.new("L", (rgb.shape[1], rgb.shape[0]), 0)
+    draw = ImageDraw.Draw(mask)
+    for tile in puzzle.tiles:
+        points = [(round(x / step), round(y / step)) for x, y in calibration.tile_polygon(tile)]
+        draw.polygon(points, fill=1)
+    outside = np.asarray(mask) == 0
+    pixels = rgb[outside]
+    if len(pixels) < 32:
+        return None
+    # 标题、边缘数字和按钮也在棋盘外，取占多数的背景样本计算均色。
+    matches = light[outside]
+    fraction = float(matches.mean())
+    if fraction < 0.55:
+        return None
+    mean = pixels[matches].mean(axis=0).round(1).tolist()
+    return VictoryDetection(True, fraction, f"棋盘外胜利背景 {fraction:.1%}，均色 {mean}",
+                            {"background_fraction": fraction, "background_rgb": mean,
+                             "background_samples": len(pixels)})
 
 
 def victory_visible(frame: np.ndarray) -> bool:
@@ -187,4 +203,5 @@ __all__ = [
     "WIN_BG",
     "WIN_BUTTON_THRESHOLD",
     "detect_victory",
+    "background_victory",
 ]

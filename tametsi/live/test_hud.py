@@ -151,6 +151,23 @@ class HudLocateTests(unittest.TestCase):
         self.assertLess(color_distance(PURPLE, (92, 0, 156)), 0.1)
         self.assertGreater(color_distance(PURPLE, (234, 51, 234)), 0.2)
 
+    def test_colour_match_excludes_bottom_decoration(self) -> None:
+        # 偏色的绿色行距离约 0.27，右下角再放一个同色的干扰图案。
+        shifted = (141, 214, 112)
+        image = self._frame([("3", WHITE, 64), ("0", PINK, 104), ("3", shifted, 144),
+                             ("0", PURPLE, 184), ("1", GREEN, 739)])
+        layout = locate_hud(image, self.puzzle, self.calibration)
+        self.assertEqual(layout.withheld, {})
+        self.assertEqual({a.key: a.box[1] for a in layout.anchors}["color:1"], 144)
+
+    def test_ignore_same_colour_above_total_and_beside_board(self) -> None:
+        image = self._frame([("3", GREEN, 55), ("3", WHITE, 104), ("0", GREEN, 144),
+                             ("0", PINK, 184), ("1", PURPLE, 224)])
+        draw_row(image, "2", GREEN, 260, x_left=920)
+        layout = locate_hud(image, self.puzzle, self.calibration)
+        self.assertEqual(layout.withheld, {})
+        self.assertEqual({a.key: a.box[1] for a in layout.anchors}["color:1"], 144)
+
     def test_non_zero_multi_digit_readings_are_normalised_with_visible_flags(self) -> None:
         image = self._frame([("12", WHITE, 64), ("5", PINK, 104), ("1", GREEN, 144), ("0", PURPLE, 184)])
         pink, green, purple = (list(group.covered_ids) for group in self.puzzle.color_groups)

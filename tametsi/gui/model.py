@@ -415,24 +415,155 @@ class EvidenceView:
 
 
 def _constraint_detail(record: dict) -> str:
-    parts = [f"覆盖 {len(record.get('scope') or ())} 格"]
+    parts = []
+    if record.get("original") is not None:
+        parts.append(f"原值 {record['original']}")
+    parts.append(f"覆盖 {len(record.get('scope') or ())} 格")
     if record.get("known_mines"):
         parts.append("已证实雷 " + ", ".join(record["known_mines"]))
+    if record.get("opened"):
+        parts.append("已翻开 " + ", ".join(record["opened"]))
+    if record.get("inferred_safe"):
+        parts.append("已推定安全 " + ", ".join(record["inferred_safe"]))
+    if "opened" not in record and record.get("known_safe"):
+        parts.append("已知安全 " + ", ".join(record["known_safe"]))
     if record.get("unknown"):
         parts.append("未知 " + ", ".join(record["unknown"]))
     parts.append(f"剩余 {record.get('remaining')}")
-    if record.get("visible") is None and record.get("kind") in ("line", "color", "total"):
+    if record.get("visible") is not None and record.get("visible") != record.get("original"):
+        parts.append(f"HUD 读数 {record['visible']}")
+    if record.get("visible") is None and record.get("kind") in ("color", "total"):
         parts.append("截图读数未保存")
     return "；".join(parts)
+
+
+def _recorded_rows(evidence: dict) -> list[EvidenceSection]:
+    """阶段 2C：只展示求解时已经用到的记录，不重建证明、不复证。"""
+    recorded = evidence.get("recorded") or {}
+    constraints = evidence.get("constraints") or ()
+    chain = evidence.get("steps") or ()
+    action = evidence.get("action") or {}
+    target = action.get("tile_id")
+    sections: list[EvidenceSection] = []
+
+    if chain:
+        last = chain[-1]
+        sections.append(
+            EvidenceSection(
+                "本轮动作",
+                (
+                    EvidenceRow(
+                        label="传播推出" if last.get("rule") else "直接规则",
+                        detail=(
+                            f"{last.get('why')}；触发 {', '.join(last.get('constraint_ids') or ()) or '—'}；"
+                            f"扣除已知 {', '.join(last.get('known_removed') or ()) or '无'}"
+                        ),
+                        kind="step",
+                        constraint_ids=tuple(last.get("constraint_ids") or ()),
+                        tile_ids=(target,) if target else (),
+                    ),
+                ),
+            )
+        )
+    model = evidence.get("model")
+    if model:
+        rows = [
+            EvidenceRow(
+                label=f"模型变量 {len(model.get('variables') or ())} 个",
+                detail="未知格：" + " ".join(model.get("variables") or ()),
+                kind="model",
+                tile_ids=tuple(model.get("variables") or ()),
+            )
+        ]
+        for row in model.get("rows") or ():
+            rows.append(
+                EvidenceRow(
+                    label="模型行 · " + (", ".join(row.get("constraint_ids") or ()) or "合并约束"),
+                    detail=f"剩余 {row.get('count')} 雷，未知格 " + ", ".join(row.get("scope") or ()),
+                    kind="model",
+                    constraint_ids=tuple(row.get("constraint_ids") or ()),
+                    tile_ids=tuple(row.get("scope") or ()),
+                )
+            )
+        sections.append(EvidenceSection("整数模型（本轮实际输入）", tuple(rows)))
+
+    section_rows = []
+    for step in chain:
+        assigned = ", ".join(
+            f"{item['tile_id']}→{'安全' if item['state'] == 'safe' else '雷'}"
+            for item in step.get("assigned") or ()
+        )
+        section_rows.append(
+            EvidenceRow(
+                label=f"第 {step.get('round')} 轮 · {step.get('rule')}",
+                detail=(
+                    f"{step.get('why')}（推出 {assigned}）；"
+                    f"触发 {', '.join(step.get('constraint_ids') or ()) or '—'}；"
+                    f"扣除已知 {', '.join(step.get('known_removed') or ()) or '无'}"
+                ),
+                kind="step",
+                constraint_ids=tuple(step.get("constraint_ids") or ()),
+                tile_ids=tuple(item["tile_id"] for item in step.get("assigned") or ()),
+            )
+        )
+    if section_rows:
+        sections.append(EvidenceSection("传播推导（本轮实际触发）", tuple(section_rows)))
+
+    exact_rows = [
+        EvidenceRow(
+            label=f"{item.get('tile_id')} → {'雷' if item.get('state') == 'mine' else '安全'}",
+            detail="由整数模型强制固定",
+            kind="step",
+            tile_ids=(item.get("tile_id"),),
+        )
+        for item in recorded.get("exact") or () if model and item["tile_id"] == target
+    ]
+    if exact_rows:
+        sections.append(EvidenceSection("模型强制结论", tuple(exact_rows)))
+
+    constraint_rows = [
+        EvidenceRow(
+            label=record.get("label") or record.get("id") or "?",
+            detail=_constraint_detail(record),
+            kind="constraint",
+            constraint_ids=(record.get("id"),),
+            tile_ids=tuple(
+                list(record.get("unknown") or ())
+                + list(record.get("known_mines") or ())
+            ),
+        )
+        for record in constraints
+    ]
+    if constraint_rows:
+        sections.append(EvidenceSection("约束明细（原始值与折算）", tuple(constraint_rows)))
+    return sections
 
 
 def evidence_view(evidence: dict | None, *, action_id: str | None = None) -> EvidenceView:
     if not evidence:
         return EvidenceView("none", "无依据", "尚未生成依据", (), None, Highlight(), action_id)
     mode = evidence.get("mode") or "unknown"
-    mode_label = "基础传播" if mode == "propagation" else "精确求解"
+    mode_label = {"propagation": "基础传播", "recorded": "求解记录"}.get(mode, "精确求解")
     action = evidence.get("action") or {}
     action_text = f"{action_label(action.get('kind'))} {action.get('tile_id')}"
+    if mode == "recorded":
+        sections = _recorded_rows(evidence)
+        rounds = evidence.get("steps") or ()
+        summary = (
+            f"{action_text}：{evidence.get('source_label') or '求解记录'}；"
+            f"{len(rounds)} 条传播记录、{len(evidence.get('constraints') or ())} 条约束，"
+            "直接使用求解记录（未重新求解或复证）"
+        )
+        return EvidenceView(
+            mode=mode,
+            mode_label=mode_label,
+            summary=summary,
+            sections=tuple(sections),
+            verification=None,
+            highlight=highlight_from_evidence(evidence),
+            action_id=action_id or evidence.get("action_id"),
+            action_label=action_text,
+        )
     sections: list[EvidenceSection] = []
     highlight = highlight_from_evidence(evidence)
     if mode == "propagation":

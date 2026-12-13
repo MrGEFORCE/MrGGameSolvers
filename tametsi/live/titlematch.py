@@ -16,6 +16,9 @@ Tametsi 把标题画在客户区左侧，竖排（自下而上），颜色是固
 
 from __future__ import annotations
 
+import time
+from collections import OrderedDict
+from copy import deepcopy
 from dataclasses import dataclass
 from functools import lru_cache
 from pathlib import Path
@@ -31,6 +34,10 @@ MAX_CHAMFER = 1.0
 MIN_INK_PIXELS = 120
 PRIMARY_SIZE = 48
 REFINE_COUNT = 12
+#: 阶段 4A：宽松候选召回的最低分。它只决定"还要不要保留这个名字进候选列表"，
+#: **不改变 ``reliable`` 的判定**（可靠身份仍用 ``MIN_SCORE`` / ``MIN_MARGIN`` /
+#: ``MAX_CHAMFER``）。用于进入额外关后按排名逐个试绑，不能当作身份结论。
+LENIENT_MIN_SCORE = 0.30
 
 
 @dataclass(frozen=True)
@@ -183,16 +190,23 @@ class _Matcher:
         return best
 
 
-def scan_title(
-    frame: np.ndarray,
-    entries,
-    *,
-    font_path: str | None,
-    font_dir: str | Path | None = None,
-    limit: int = 5,
-) -> dict:
-    """在截图上找标题并返回匹配候选；读不到时 ``reliable=False`` 且候选为空。"""
-    result: dict = {
+@dataclass(frozen=True)
+class TitlePattern:
+    """从一张帧里提取出的标题图案（已旋转、裁剪，形状 + 字节可逐帧比较）。"""
+
+    region: str
+    mask: np.ndarray
+
+    @property
+    def shape(self) -> tuple[int, ...]:
+        return tuple(int(size) for size in self.mask.shape)
+
+    def signature(self) -> tuple:
+        return (self.region, self.shape, self.mask.tobytes())
+
+
+def _empty_result() -> dict:
+    return {
         "available": True,
         "reliable": False,
         "reason": None,
@@ -203,10 +217,16 @@ def scan_title(
         "runner_up": None,
         "chamfer": None,
         "font": None,
+        "lenient": False,
     }
-    if frame is None or getattr(frame, "size", 0) == 0:
-        result.update(available=False, reason="没有可用的客户区截图", reason_code="no-frame")
-        return result
+
+
+def _resolve_targets(
+    entries,
+    font_path: str | None,
+    font_dir: str | Path | None,
+) -> tuple[str | None, list[tuple[object, str]], dict | None]:
+    """解析字体与目录；给出 ``(字体, 候选文本, 错误结果)``。"""
     resolved = font_path
     if resolved is None and font_dir is not None:
         for name in ("DejaVuSans-Bold.ttf", "DejaVuSans.ttf"):
@@ -215,19 +235,27 @@ def scan_title(
                 resolved = str(candidate)
                 break
     if not resolved or not Path(resolved).is_file():
+        result = _empty_result()
         result.update(
             available=False,
             reason="没有找到游戏自带字体（DejaVuSans），无法比对标题",
             reason_code="no-font",
         )
-        return result
+        return None, [], result
     texts = [(entry, entry.title) for entry in entries if str(entry.title).strip()]
     if not texts:
+        result = _empty_result()
         result.update(available=False, reason="关卡目录为空", reason_code="empty-catalog")
-        return result
+        return None, [], result
+    return resolved, texts, None
 
-    best_region = None
-    best_mask = None
+
+def extract_title_pattern(frame: np.ndarray) -> tuple[TitlePattern | None, str | None]:
+    """按原顺序检查左侧/顶部候选区域，返回进入匹配器的图案或失败原因。
+
+    每帧都必须重新执行这一段（区域选择、蓝色墨迹、旋转、裁剪与有效性）；只有图案完全
+    相同才允许复用评分。返回 ``(pattern, None)`` 或 ``(None, reason_code)``。
+    """
     for name, region, vertical in _regions(frame):
         if region.size == 0:
             continue
@@ -246,14 +274,57 @@ def scan_title(
         # 游戏标题固定在左侧。蓝色格与标题同色，不能用像素总数决定优先级。
         if ink > cropped.size * 0.65:
             continue
-        best_region = name
-        best_mask = cropped
-        break
-    if best_mask is None:
-        result.update(reason="画面里没有找到标题文字", reason_code="no-text")
-        return result
+        return TitlePattern(name, cropped), None
+    return None, "no-text"
 
-    matcher = _Matcher(best_mask, resolved)
+
+def _glyph_scores(mask: np.ndarray, texts, font_path: str) -> dict[str, float]:
+    """逐字归一化互相关，减轻游戏字体和模板字宽、字距不同造成的累计偏移。"""
+    spans: list[slice] = []
+    boxes = ndimage.find_objects(ndimage.label(mask)[0])
+    for x in sorted((box[1] for box in boxes), key=lambda s: s.start):
+        # 合并 i、j 等上下分离的笔画。相邻但不相交的字符保持独立。
+        if spans and x.start < spans[-1].stop:
+            spans[-1] = slice(spans[-1].start, max(spans[-1].stop, x.stop))
+        else:
+            spans.append(x)
+    if len(spans) < 3:
+        return {}
+    shape = (16, 24)
+    observed = [_normalize(_crop_ink(mask[:, x]), shape) for x in spans]
+    scores = {}
+    for _, title in texts:
+        chars = "".join(title.split())
+        if len(chars) != len(spans):
+            continue
+        templates = [_render_mask(c, font_path, PRIMARY_SIZE, 0) for c in chars]
+        if any(t is None for t in templates):
+            continue
+        scores[title] = sum(
+            _ncc(a, _normalize(t, shape)) for a, t in zip(observed, templates)
+        ) / len(chars)
+    return scores
+
+
+def _score_pattern(
+    pattern: TitlePattern,
+    texts: list[tuple[object, str]],
+    font_path: str,
+    limit: int,
+    *,
+    lenient: bool = False,
+) -> dict:
+    """对一份已提取的图案跑完整的目录评分（首轮 + 复核 + 倒角）。
+
+    ``lenient`` 只用于额外关的候选召回：不可靠时不再清空候选，而是保留达到
+    :data:`LENIENT_MIN_SCORE` 的有序 Top K，并把同名条目按真实 ID 区分（三个
+    ``H2O`` 是不同的 ``.puz``）。``reliable`` 仍按严格阈值计算，调用方不得把
+    低分候选当成可靠身份。
+    """
+    result = _empty_result()
+    best_region = pattern.region
+    best_mask = pattern.mask
+    matcher = _Matcher(best_mask, font_path)
     scored = sorted(
         ((matcher.primary(entry.title), entry) for entry, _text in texts),
         key=lambda item: item[0],
@@ -278,12 +349,22 @@ def scan_title(
     result["top_score"] = round(top, 4)
     result["runner_up"] = round(runner, 4)
     result["chamfer"] = round(chamfer, 3)
-    result["font"] = Path(resolved).name
+    result["font"] = Path(font_path).name
+
+    reliable = top >= MIN_SCORE and (top - runner) >= MIN_MARGIN and chamfer <= MAX_CHAMFER
+    if lenient and not reliable:
+        # 逐字分数只影响试绑顺序。保留严格整行分数和可靠性供身份核验。
+        glyphs = _glyph_scores(best_mask, texts, font_path)
+        scored = sorted(
+            ((max(value, glyphs.get(entry.title, -1.0)), entry) for value, entry in scored),
+            key=lambda item: item[0], reverse=True,
+        )
 
     unique: list[TitleCandidate] = []
     seen_titles: set[str] = set()
     for score, entry in scored:
-        key = entry.title.lower()
+        # 宽松召回必须保留真实 .puz 标识：额外的"三个 H2O"是不同关卡，不能按标题去重。
+        key = str(entry.id) if lenient else entry.title.lower()
         if key in seen_titles:
             continue
         seen_titles.add(key)
@@ -300,7 +381,7 @@ def scan_title(
         if len(unique) >= limit:
             break
     result["candidates"] = [candidate.to_json() for candidate in unique]
-    reliable = top >= MIN_SCORE and (top - runner) >= MIN_MARGIN and chamfer <= MAX_CHAMFER
+    result["lenient"] = bool(lenient)
     result["reliable"] = reliable
     if not reliable:
         result["reason"] = (
@@ -308,14 +389,256 @@ def scan_title(
             "请按名称选择"
         )
         result["reason_code"] = "ambiguous"
-        result["candidates"] = []
+        if lenient:
+            # 只保留达到宽松门槛的名字；低分候选仍不是可靠身份，只能拿去逐帧累计排名。
+            result["candidates"] = [
+                candidate
+                for candidate in result["candidates"]
+                if float(candidate.get("score") or 0.0) >= LENIENT_MIN_SCORE
+            ]
+            if not result["candidates"]:
+                result["reason_code"] = "no-candidate"
+        else:
+            result["candidates"] = []
     return result
 
 
+def scan_title(
+    frame: np.ndarray,
+    entries,
+    *,
+    font_path: str | None,
+    font_dir: str | Path | None = None,
+    limit: int = 5,
+    lenient: bool = False,
+) -> dict:
+    """在截图上找标题并返回匹配候选；读不到时 ``reliable=False`` 且候选为空。
+
+    这是**无缓存基准**：每帧都重新提取图案并跑完整目录评分。实机链路用
+    :class:`TitleScorer`，两者共用同一份提取与评分实现。``lenient=True`` 时保留
+    不可靠但达到宽松门槛的有序候选（仅供额外关试绑排序，仍不是可靠身份）。
+    """
+    _empty = _empty_result()
+    if frame is None or getattr(frame, "size", 0) == 0:
+        _empty.update(available=False, reason="没有可用的客户区截图", reason_code="no-frame")
+        return _empty
+    resolved, texts, error = _resolve_targets(entries, font_path, font_dir)
+    if error is not None:
+        return error
+    pattern, reason = extract_title_pattern(frame)
+    if pattern is None:
+        _empty.update(reason="画面里没有找到标题文字", reason_code=reason)
+        return _empty
+    return _score_pattern(pattern, texts, resolved, limit, lenient=lenient)
+
+
+#: 影响评分的模块常量。缓存键带上它：改参数（阈值、字高、复核数量）后不会误用旧评分。
+SCORE_PARAMS = (
+    MIN_SCORE,
+    MIN_MARGIN,
+    MAX_CHAMFER,
+    TITLE_HEIGHT,
+    PRIMARY_SIZE,
+    REFINE_COUNT,
+)
+
+#: 宽松候选召回的参数；进入缓存键，切换严格/宽松不会误用旧评分。
+LENIENT_PARAMS = (LENIENT_MIN_SCORE,)
+
+
+def _font_signature(font_path: str) -> tuple:
+    """主字体与备用字体的路径 + 大小 + 修改时间；文件替换后缓存必须失效。"""
+    signature = []
+    for path in _font_files(font_path):
+        try:
+            stat = Path(path).stat()
+        except OSError:
+            signature.append((path, None, None))
+            continue
+        signature.append((path, int(stat.st_size), int(stat.st_mtime_ns)))
+    return tuple(signature)
+
+
+def _catalog_signature(texts: list[tuple[object, str]]) -> tuple:
+    """参与评分的目录内容与**顺序**；增删、改名、换序都换键。"""
+    return tuple((str(entry.id), str(title)) for entry, title in texts)
+
+
+class TitleScorer:
+    """按帧提取 + 有界评分缓存（阶段 3A）。
+
+    只有「这一帧最终进入匹配器的图案」与前次完全相同才复用评分：键包含区域来源、
+    图案形状与完整字节、字体文件签名、目录内容与顺序、候选上限与评分常量。
+    命中时仍每帧重新提取图案；身份/结构核对由调用方另行完整执行，绝不复用结论。
+
+    ``stats`` 记录请求、命中、未命中、失效原因与最近一次的提取/评分耗时；返回字典里
+    的 ``cache`` / ``timings`` 只作诊断，不参与身份判断。调用方改写返回值不会污染缓存。
+    """
+
+    def __init__(
+        self,
+        entries,
+        *,
+        font_path: str | None,
+        font_dir: str | Path | None = None,
+        limit: int = 5,
+        size: int = 4,
+        reuse: bool = True,
+        lenient: bool = False,
+    ) -> None:
+        self.entries = tuple(entries)
+        self.font_path = font_path
+        self.font_dir = font_dir
+        self.limit = int(limit)
+        self.size = max(1, int(size))
+        self.reuse = bool(reuse)
+        self.lenient = bool(lenient)
+        self._cache: OrderedDict[tuple, dict] = OrderedDict()
+        self._last_parts: dict | None = None
+        self.stats: dict = {
+            "requests": 0,
+            "hits": 0,
+            "misses": 0,
+            "scored": 0,
+            "unscored": 0,
+            "evictions": 0,
+            "invalidations": {},
+            "last_extract_ms": 0.0,
+            "last_score_ms": 0.0,
+            "last_total_ms": 0.0,
+        }
+
+    def __call__(self, frame: np.ndarray) -> dict:
+        return self.scan(frame)
+
+    def _key(self, pattern: TitlePattern, font_path: str, texts) -> tuple:
+        return (
+            pattern.signature(),
+            font_path,
+            _font_signature(font_path),
+            _catalog_signature(texts),
+            self.limit,
+            SCORE_PARAMS,
+            self.lenient,
+            LENIENT_PARAMS,
+        )
+
+    def _miss_reason(self, current: tuple) -> str:
+        previous = self._last_parts
+        if previous is None:
+            return "first"
+        if previous == current:
+            # 键与上一帧相同却不在缓存里：只可能是被有界缓存挤掉（或复用刚被关掉）。
+            return "evicted"
+        for index, name in enumerate(
+            ("pattern-changed", "font-changed", "font-changed",
+             "catalog-changed", "limit-changed", "params-changed",
+             "lenient-changed", "params-changed")
+        ):
+            if index < len(previous) and previous[index] != current[index]:
+                return name
+        return "pattern-changed"
+
+    def _remember(self, key: tuple, result: dict) -> None:
+        if not self.reuse:
+            return
+        self._cache[key] = deepcopy(result)
+        self._cache.move_to_end(key)
+        while len(self._cache) > self.size:
+            self._cache.popitem(last=False)
+            self.stats["evictions"] += 1
+
+    def scan(self, frame: np.ndarray, *, timings: dict | None = None) -> dict:
+        started = time.perf_counter()
+        self.stats["requests"] += 1
+        self.stats["last_extract_ms"] = 0.0
+        self.stats["last_score_ms"] = 0.0
+        if frame is None or getattr(frame, "size", 0) == 0:
+            result = _empty_result()
+            result.update(available=False, reason="没有可用的客户区截图", reason_code="no-frame")
+            self.stats["unscored"] += 1
+            self.stats["last_total_ms"] = round((time.perf_counter() - started) * 1000.0, 3)
+            return result
+        resolved, texts, error = _resolve_targets(self.entries, self.font_path, self.font_dir)
+        if error is not None:
+            self.stats["unscored"] += 1
+            self.stats["last_total_ms"] = round((time.perf_counter() - started) * 1000.0, 3)
+            return error
+
+        extracted = time.perf_counter()
+        pattern, reason = extract_title_pattern(frame)
+        extract_ms = (time.perf_counter() - extracted) * 1000.0
+        self.stats["last_extract_ms"] = round(extract_ms, 3)
+        if pattern is None:
+            result = _empty_result()
+            result.update(reason="画面里没有找到标题文字", reason_code=reason)
+            self.stats["unscored"] += 1
+            self.stats["last_total_ms"] = round((time.perf_counter() - started) * 1000.0, 3)
+            if timings is not None:
+                timings.update(
+                    extract=round(extract_ms, 3),
+                    score=0.0,
+                    total=self.stats["last_total_ms"],
+                    cache="none",
+                )
+            return result
+
+        key = self._key(pattern, resolved, texts)
+        key_parts = key
+        cached = self._cache.get(key) if self.reuse else None
+        if cached is not None:
+            self._cache.move_to_end(key)
+            self.stats["hits"] += 1
+            result = deepcopy(cached)
+            score_ms = 0.0
+            cache_info = {"status": "hit", "reason": None, "reuse": True}
+        else:
+            scored = time.perf_counter()
+            result = _score_pattern(pattern, texts, resolved, self.limit, lenient=self.lenient)
+            score_ms = (time.perf_counter() - scored) * 1000.0
+            self.stats["misses"] += 1
+            self.stats["scored"] += 1
+            reason_code = "disabled" if not self.reuse else self._miss_reason(key_parts)
+            if reason_code not in ("first", "disabled"):
+                self.stats["invalidations"][reason_code] = (
+                    self.stats["invalidations"].get(reason_code, 0) + 1
+                )
+            cache_info = {
+                "status": "miss",
+                "reason": reason_code,
+                "reuse": bool(self.reuse),
+            }
+            self._remember(key, result)
+        self._last_parts = key_parts
+        total_ms = (time.perf_counter() - started) * 1000.0
+        self.stats["last_score_ms"] = round(score_ms, 3)
+        self.stats["last_total_ms"] = round(total_ms, 3)
+        result["cache"] = cache_info
+        result["timings"] = {
+            "extract": round(extract_ms, 3),
+            "score": round(score_ms, 3),
+            "total": round(total_ms, 3),
+        }
+        if timings is not None:
+            timings.update(
+                extract=round(extract_ms, 3),
+                score=round(score_ms, 3),
+                total=round(total_ms, 3),
+                cache=cache_info["status"],
+            )
+        return result
+
+
 __all__ = [
+    "LENIENT_MIN_SCORE",
+    "LENIENT_PARAMS",
     "MAX_CHAMFER",
     "MIN_MARGIN",
     "MIN_SCORE",
+    "SCORE_PARAMS",
     "TitleCandidate",
+    "TitlePattern",
+    "TitleScorer",
+    "extract_title_pattern",
     "scan_title",
 ]

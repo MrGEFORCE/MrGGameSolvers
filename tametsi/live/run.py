@@ -35,7 +35,7 @@ import time
 from dataclasses import dataclass, field, replace
 from datetime import datetime
 from pathlib import Path
-from typing import Callable, Protocol
+from typing import Callable, Protocol, Sequence
 
 import numpy as np
 
@@ -49,6 +49,9 @@ from .glyphs import GlyphStore
 from .input import InputError
 from .identity import check_title_only, probe_frame
 from .install import column_countdown as read_column_countdown
+from . import latency
+from .incremental import FrameCache, perf_summary as incremental_summary
+from .advance import AdvancePrefetcher, AdvanceRequest, Harvest, freeze
 from .recognize import RecognitionError, TileReading, TileState, read_tile
 from .report import DEFAULT_OUTPUT_ROOT, AnalysisResult, analyze, write_report
 from .step import (
@@ -62,11 +65,12 @@ from .step import (
     plan_actions,
     plan_step,
     preflight,
+    preflight_many,
     solve_snapshot,
 )
 from .theme import DEFAULT_THEME, Theme
 from .timing import TimingConfig
-from .victory import VictoryDetection, detect_victory, victory_visible
+from .victory import VictoryDetection, detect_victory, victory_visible, background_victory
 from .window import (
     CanvasGeometry,
     PressTargetError,
@@ -77,6 +81,7 @@ from .window import (
     capture_client,
     find_window,
     foreground_hwnd,
+    grab_stats,
     require_press_target,
 )
 
@@ -117,6 +122,15 @@ class LiveSnapshot:
     analyze_s: float = 0.0
     #: 阶段 13：这一帧的画布在屏幕上的位置；几何变化靠它和新帧对比。
     geometry: CanvasGeometry | None = None
+    #: 主动等待（settle）耗时；``capture_s`` 还包含窗口定位与前台核对。
+    wait_s: float = 0.0
+    #: 抓帧分段耗时（毫秒，仅性能日志）：settle / geometry / grab / total。
+    capture_timings: dict = field(default_factory=dict)
+    #: 像素真正抓下来的时刻（``latency.now()``，本进程单调时钟）。复用批尾快照时用它算帧龄，
+    #: 不能用"现在减去识别耗时"，否则识别越慢越显得新鲜。
+    captured_at: float = 0.0
+    #: 这张快照的来源：``capture``（现抓）/ ``seed``（绑定帧）/ ``carry``（复用批尾）。
+    source: str = "capture"
 
     @property
     def trusted(self) -> bool:
@@ -215,6 +229,27 @@ class LiveBackend:
         self._seed_snapshot: LiveSnapshot | None = None
         # 最近一次按下前落点核对的结果（成功或失败都保留，供轨迹记录）。
         self.last_press_target: dict | None = None
+        #: 最近一次标题/结构身份核对的毫秒耗时（性能日志用）。
+        self.last_identity_ms: float | None = None
+        #: 阶段 3A：标题探针与结构核对分开计时；缓存只影响评分，不影响身份结论。
+        self.last_title_ms: float | None = None
+        self.last_structure_ms: float | None = None
+        self.last_title_cache: dict | None = None
+        #: 阶段 2B-2：逐格增量识别的会话级缓存（与本次绑定同寿命）。
+        self.frame_cache = FrameCache(
+            mode=getattr(self.timings, "incremental_mode", "on"),
+            audit_every=getattr(self.timings, "audit_every", 5),
+        )
+        #: 阶段 2B-3：标雷期间提前识别。一个绑定一份，最多一个在途任务。
+        self.prefetcher = AdvancePrefetcher(
+            mode=getattr(self.timings, "advance_mode", "on"),
+            min_flags=getattr(self.timings, "advance_min_flags", 5),
+            wait=getattr(self.timings, "advance_wait", 0.02),
+        )
+        #: 最近一次批尾取候选的结果（只用于日志与界面，不参与判断）。
+        self.last_advance: Harvest | None = None
+        #: 阶段 2B-4：最近一帧的整帧主色，作为下一帧背景统计快路的候选（严格过半才采信）。
+        self.last_background: tuple[int, int, int] | None = None
 
     def seed(self, snapshot: LiveSnapshot) -> None:
         """把一张已经核对过的整帧交给下一次 ``observe()`` 复用。"""
@@ -224,15 +259,84 @@ class LiveBackend:
         snapshot, self._seed_snapshot = self._seed_snapshot, None
         return snapshot
 
+    def snapshot_from_frame(
+        self,
+        image: np.ndarray,
+        *,
+        captured_at: float | None = None,
+        geometry=None,
+        frame_source: str = "frozen",
+    ) -> LiveSnapshot:
+        """在**已冻结的一帧**上做整帧识别，不抓新图（阶段 4A 候选试绑用）。
+
+        进入额外关后要按标题候选排名在同一张帧上逐个试绑；每次重新抓图会让"同一张帧"
+        的承诺失效，也会在候选之间读到不同画面。这里只做识别，不改窗口、不抓像素；
+        调用方负责窗口/焦点核对与取消。
+        """
+        started = time.perf_counter()
+        try:
+            analysis = analyze(
+                self.puzzle,
+                image,
+                info=self.baseline,
+                calibration=self.calibration,
+                theme=self.theme,
+                glyphs=self.glyphs,
+                frame_source=frame_source,
+                count_cache=self.count_cache,
+                column_countdown=self.column_countdown,
+                cache=self.frame_cache,
+                advance=None,
+                # 试绑用的临时会话：即使读数可信也不写计数缓存，避免错误候选污染正式口径。
+                save_cache=False,
+                background_hint=(
+                    self.last_background
+                    if getattr(self.timings, "background_fast", True)
+                    else None
+                ),
+                background_probe=getattr(self.timings, "background_probe", None),
+            )
+        except RecognitionError as exc:
+            raise SessionStop("recalibrate", f"识别中止：{exc}") from exc
+        finished = time.perf_counter()
+        self.last_background = analysis.recognition.background
+        return LiveSnapshot(
+            frame=image,
+            analysis=analysis,
+            window=self.baseline,
+            analyze_s=finished - started,
+            geometry=geometry if geometry is not None else self.geometry,
+            captured_at=latency.now() if captured_at is None else captured_at,
+            source=frame_source,
+        )
+
     def identity_check(self, snapshot: LiveSnapshot) -> dict | None:
-        """用这张整帧核对关卡身份；没有身份信息时返回 ``None``（不参与判断）。"""
+        """用这张整帧核对关卡身份；没有身份信息时返回 ``None``（不参与判断）。
+
+        ``last_identity_ms`` 记录标题探针 + 结构核对的毫秒耗时，只用于性能日志。
+        阶段 3A：标题探针即使命中评分缓存，也仍在这张新帧上重新提取图案并完整执行结构
+        核对；``last_title_ms`` / ``last_structure_ms`` 分开计时，``last_title_cache``
+        记录本次请求是命中还是未命中（含失效原因）。
+        """
+        started = time.perf_counter()
+        self.last_title_cache = None
         probe = None
         if self.title_probe is not None:
             probe = probe_frame(self.title_probe, snapshot.frame)
+            if isinstance(probe, dict):
+                cache = probe.get("cache")
+                self.last_title_cache = dict(cache) if isinstance(cache, dict) else None
+        titled = time.perf_counter()
         if self.identity is None:
             # 没有结构基线（例如绑定帧待复核）时仍独立核对标题。
-            return check_title_only(self.puzzle.id, self.puzzle.title, probe)
-        return self.identity.check(snapshot, title_probe=probe)
+            checked = check_title_only(self.puzzle.id, self.puzzle.title, probe)
+        else:
+            checked = self.identity.check(snapshot, title_probe=probe)
+        finished = time.perf_counter()
+        self.last_title_ms = (titled - started) * 1000.0
+        self.last_structure_ms = (finished - titled) * 1000.0
+        self.last_identity_ms = (finished - started) * 1000.0
+        return checked
 
     def _find_baseline_window(self) -> tuple[WindowInfo, CanvasGeometry]:
         """核对窗口身份与画布可见性；允许窗口移动、客户区放大。
@@ -284,7 +388,67 @@ class LiveBackend:
                         "client_size": [list(previous.client_size), list(geometry.client_size)],
                     }
                 )
+                # 客户区尺寸或 DPI 变化会改变像素与坐标的对应关系：逐格读数不能沿用。
+                # 窗口平移不改变画布内容（画布锚定客户区左上角），因此不作废。
+                if previous.client_size != geometry.client_size or previous.dpi != geometry.dpi:
+                    self.invalidate_frames("geometry")
         self.geometry = geometry
+
+    def invalidate_frames(self, reason: str) -> None:
+        """作废逐格增量缓存（阶段 2B-2）：下一次抓帧整帧重读。
+
+        同时作废在途的提前识别任务（阶段 2B-3）：暂停、失焦、停止、换关、撤旗、冲突
+        之后，那一批的候选已经不代表当前画面，迟到的结果绝不能跨批次写入。
+        """
+        cache = getattr(self, "frame_cache", None)
+        if cache is not None:
+            cache.invalidate(reason)
+        prefetcher = getattr(self, "prefetcher", None)
+        if prefetcher is not None:
+            prefetcher.cancel(reason)
+
+    def force_frames(self, tile_ids) -> None:
+        """把指定格子登记为下一帧必须重读（上批动作目标、撤旗目标）。"""
+        cache = getattr(self, "frame_cache", None)
+        if cache is not None:
+            cache.force_tiles(tile_ids)
+
+    def advance_submit(
+        self,
+        key: str,
+        frame: np.ndarray,
+        *,
+        skip=(),
+        expect_opened: str | None = None,
+    ) -> str:
+        """把一张只读快照交给后台做提前识别；返回空串表示已提交。"""
+        prefetcher = getattr(self, "prefetcher", None)
+        if prefetcher is None:
+            return "no-prefetcher"
+        mode = getattr(self.timings, "advance_mode", "on")
+        prefetcher.mode = mode if mode in ("off", "on") else "on"
+        prefetcher.min_flags = max(1, int(getattr(self.timings, "advance_min_flags", 5) or 1))
+        prefetcher.wait = max(0.0, float(getattr(self.timings, "advance_wait", 0.02) or 0.0))
+        if prefetcher.mode == "off":
+            return "off"
+        request = AdvanceRequest(
+            key=str(key),
+            puzzle=self.puzzle,
+            frame=freeze(frame),
+            calibration=self.calibration,
+            theme=self.theme,
+            # 后台不能和主线程共用一份可变字库：补学模板会改变匹配结果。
+            glyphs=self.glyphs.snapshot(),
+            skip=frozenset(str(tile_id) for tile_id in skip),
+            expect_opened=expect_opened,
+        )
+        return prefetcher.submit(request)
+
+    def cancel_advance(self, reason: str) -> None:
+        """作废在途的提前识别任务（迟到结果不跨批次写入）。"""
+        prefetcher = getattr(self, "prefetcher", None)
+        if prefetcher is not None:
+            prefetcher.cancel(reason)
 
     def wait_focus(self, timeout: float) -> bool:
         """等待用户把目标窗口切回前台；窗口消失或画面不可用时立即返回 ``False``。"""
@@ -320,7 +484,13 @@ class LiveBackend:
         # 等待期间用户可能移动过窗口，恢复后重新核对（画布原点按最新窗口重算）。
         return self._find_baseline_window()
 
-    def capture(self, *, focus: bool = False, settle: float | None = None) -> LiveSnapshot:
+    def capture(
+        self,
+        *,
+        focus: bool = False,
+        settle: float | None = None,
+        advance_key: str | None = None,
+    ) -> LiveSnapshot:
         started = time.perf_counter()
         current, geometry = self._current_window(focus=focus)
         settle_s = (
@@ -328,6 +498,7 @@ class LiveBackend:
             if settle is not None
             else (self.timings.initial_settle if focus else 0.0)
         )
+        grab_timings: dict = {}
         try:
             frame, geometry = capture_canvas(
                 current,
@@ -335,6 +506,7 @@ class LiveBackend:
                 offset=self.canvas_offset,
                 focus=focus,
                 settle=settle_s,
+                timings=grab_timings,
             )
         except WindowError as exc:
             raise SessionStop("window-changed", f"抓取失败：{exc}") from exc
@@ -347,7 +519,29 @@ class LiveBackend:
             raise SessionStop(
                 "window-changed", "抓取期间窗口位置或尺寸发生变化，画面与坐标不再对应"
             )
+        #: 阶段 2B-2：模式跟 ``timings`` 走，开关跨会话生效。
+        self.frame_cache.mode = getattr(self.timings, "incremental_mode", "on")
+        self.frame_cache.audit_every = max(0, int(getattr(self.timings, "audit_every", 5) or 0))
+        #: 阶段 2B-3：只有调用方明确点了批次键（批尾帧）才去取提前识别的候选。
+        #: 取候选发生在**像素已经到手之后**、识别开始之前；所有点击此时都已完成。
+        #: 等待时长单独记在 ``advance.waited_ms``，不计入 ``analyze_s``（并行耗时不能相加）。
+        advance = None
+        if advance_key is not None:
+            prefetcher = getattr(self, "prefetcher", None)
+            if prefetcher is not None:
+                prefetcher.mode = getattr(self.timings, "advance_mode", "on")
+                prefetcher.wait = max(
+                    0.0, float(getattr(self.timings, "advance_wait", 0.02) or 0.0)
+                )
+                advance = prefetcher.harvest(advance_key, frame)
+                self.last_advance = advance
         analyzed = time.perf_counter()
+        #: 阶段 2B-4：整帧背景色用上一帧主色做候选（严格过半才采信，结果与不传完全一致）。
+        background_hint = (
+            self.last_background
+            if getattr(self.timings, "background_fast", True)
+            else None
+        )
         try:
             analysis = analyze(
                 self.puzzle,
@@ -359,11 +553,16 @@ class LiveBackend:
                 frame_source="window",
                 count_cache=self.count_cache,
                 column_countdown=self.column_countdown,
+                cache=self.frame_cache,
+                advance=advance if advance is not None and advance.ok else None,
+                background_hint=background_hint,
+                background_probe=getattr(self.timings, "background_probe", None),
             )
         except RecognitionError as exc:
             raise SessionStop("recalibrate", f"识别中止：{exc}") from exc
         finished = time.perf_counter()
         self.geometry = geometry
+        self.last_background = analysis.recognition.background
         return LiveSnapshot(
             frame=frame,
             analysis=analysis,
@@ -371,6 +570,11 @@ class LiveBackend:
             capture_s=captured - started,
             analyze_s=finished - analyzed,
             geometry=geometry,
+            wait_s=float(grab_timings.get("settle", 0.0)) / 1000.0,
+            capture_timings=grab_timings,
+            # 帧龄从像素到手的时刻算起：``analyze`` 再慢也不让这张帧"变新"。
+            captured_at=captured,
+            source="capture",
         )
 
     def clear_batch_hover(self, snapshot: LiveSnapshot, last_click: tuple[int, int]) -> bool:
@@ -420,8 +624,28 @@ class LiveBackend:
             canvas=fresh.geometry,
             canvas_size=self.canvas_size,
             canvas_offset=self.canvas_offset,
+            # 同一帧的识别结果：复用背景色与目标读数，不再重做全图 np.unique。
+            recognition=fresh.analysis.recognition,
         )
         return list(checks), reading
+
+    def preflight_many(
+        self, plans: Sequence[StepPlan], fresh: LiveSnapshot
+    ) -> list[tuple[list[PreflightCheck], TileReading | None]]:
+        """同一帧上一批计划的预检（窗口级核对只做一次，见 :func:`preflight_many`）。"""
+        return preflight_many(
+            self.puzzle,
+            fresh.analysis,
+            fresh.window or self.baseline,
+            plans,
+            fresh.frame,
+            theme=self.theme,
+            glyphs=self.glyphs,
+            canvas=fresh.geometry,
+            canvas_size=self.canvas_size,
+            canvas_offset=self.canvas_offset,
+            recognition=fresh.analysis.recognition,
+        )
 
     def press_guard(self, plan: StepPlan) -> Callable[[], None]:
         """按下前的最后一道核对：前台、画布可见性、落点接收窗口与**目标画布坐标**。
@@ -495,6 +719,12 @@ class LiveBackend:
 
         不做整帧识别、不重解。失焦或画面不可用（裁切/越屏/消失）直接抛
         :class:`SessionStop`，由调用方停止派发后续点击；目标格读数交给调用方判断是否跳过。
+
+        阶段 2B-4：分段计时写进 ``BatchProbe.timings``（``check`` 前后台核对、``grab`` 区域
+        BitBlt、``convert`` BGRA→RGB、``recheck`` 抓后窗口复核、``victory`` 胜利判定、
+        ``background``/``sample``/``classify``/``ocr`` 读格四段、``total`` 合计）。
+        这些段互不重叠，合起来等于 ``total``；它们与 ``capture_s``/``read_s`` 是同一段
+        时间的两种切法，**不能相加**。
         """
         started = time.perf_counter()
         foreground = foreground_hwnd()
@@ -504,6 +734,8 @@ class LiveBackend:
                 f"批内失焦（前台 {foreground}，目标 {self.baseline.hwnd}）；已停止派发后续点击",
             )
         current, _geometry = self._find_baseline_window()
+        checked = time.perf_counter()
+        grab_timings: dict = {}
         try:
             frame, geometry = capture_canvas(
                 current,
@@ -511,6 +743,7 @@ class LiveBackend:
                 offset=self.canvas_offset,
                 focus=False,
                 settle=0.0,
+                timings=grab_timings,
             )
         except WindowError as exc:
             raise SessionStop("window-changed", f"批内抓取失败：{exc}") from exc
@@ -526,8 +759,51 @@ class LiveBackend:
             raise SessionStop(
                 "window-changed", "批内窗口位置或尺寸发生变化，剩余动作不再派发"
             )
-        if victory_visible(frame):
-            return BatchProbe(ok=False, tile_id=plan.tile_id, code="victory", detail="已检测到胜利画面")
+        rechecked = time.perf_counter()
+        won = background_victory(frame, self.puzzle, self.calibration) is not None or victory_visible(frame)
+        checked_victory = time.perf_counter()
+
+        def breakdown(region: tuple[int, int], read: dict | None = None, *, done=None) -> dict:
+            """把这一帧的各段耗时拼成一份日志用的字典（不重叠，可相加到 ``total``）。"""
+            read = read or {}
+            return {
+                "check": round((checked - started) * 1000.0, 3),
+                "settle": grab_timings.get("settle", 0.0),
+                "geometry": grab_timings.get("geometry", 0.0),
+                "grab": grab_timings.get("grab", 0.0),
+                "convert": grab_timings.get("convert", 0.0),
+                "recheck": round((rechecked - captured) * 1000.0, 3),
+                "victory": round((checked_victory - rechecked) * 1000.0, 3),
+                "background": read.get("background", 0.0),
+                "background_probe": read.get("background_probe"),
+                "background_sample": read.get("background_sample"),
+                "background_pack": read.get("background_pack"),
+                "background_count": read.get("background_count"),
+                "sample": read.get("sample", 0.0),
+                "classify": read.get("classify", 0.0),
+                "ocr": read.get("ocr", 0.0),
+                "total": round(((done or time.perf_counter()) - started) * 1000.0, 3),
+                "region": [int(region[0]), int(region[1])],
+                # 背景统计是否走了快路：1 命中，0 回落原算法（``None`` 表示没用候选）。
+                "fast": read.get("background_fast"),
+            }
+
+        region = (geometry.screen_rect[2] - geometry.screen_rect[0],
+                  geometry.screen_rect[3] - geometry.screen_rect[1])
+        if won:
+            return BatchProbe(
+                ok=False,
+                tile_id=plan.tile_id,
+                code="victory",
+                detail="已检测到胜利画面",
+                timings=breakdown(region),
+            )
+        hint = (
+            self.last_background
+            if getattr(self.timings, "background_fast", True)
+            else None
+        )
+        read_timings: dict = {}
         try:
             reading = read_tile(
                 self.puzzle,
@@ -536,24 +812,33 @@ class LiveBackend:
                 plan.tile_id,
                 theme=self.theme,
                 glyphs=self.glyphs,
+                background_hint=hint,
+                background_probe=getattr(self.timings, "background_probe", None),
+                timings=read_timings,
             )
         except RecognitionError as exc:
+            done = time.perf_counter()
             return BatchProbe(
                 ok=False,
                 tile_id=plan.tile_id,
                 code="unclear",
                 detail=f"目标格单格读取失败：{exc}",
                 capture_s=captured - started,
-                read_s=time.perf_counter() - captured,
+                read_s=done - captured,
                 client_origin=after.client_origin,
+                frame=frame,
+                timings=breakdown(region, read_timings, done=done),
             )
+        done = time.perf_counter()
         return BatchProbe(
             ok=True,
             tile_id=plan.tile_id,
             reading=reading,
             capture_s=captured - started,
-            read_s=time.perf_counter() - captured,
+            read_s=done - captured,
             client_origin=after.client_origin,
+            frame=frame,
+            timings=breakdown(region, read_timings, done=done),
         )
 
     def await_feedback(self, plan: StepPlan) -> Feedback:
@@ -573,14 +858,14 @@ class LiveBackend:
         )
 
     def victory(self, frame: np.ndarray) -> VictoryDetection:
-        return detect_victory(frame)
+        return background_victory(frame, self.puzzle, self.calibration) or detect_victory(frame)
 
     def await_victory(self, budget: float) -> tuple[LiveSnapshot, VictoryDetection]:
         deadline = time.monotonic() + max(0.0, budget)
         last: tuple[LiveSnapshot, VictoryDetection] | None = None
         while True:
             snapshot = self.capture(focus=False, settle=self.timings.victory_settle)
-            detection = detect_victory(snapshot.frame)
+            detection = self.victory(snapshot.frame)
             last = (snapshot, detection)
             if detection.confirmed or time.monotonic() >= deadline:
                 return last
@@ -679,12 +964,43 @@ def _hud_counts(snapshot: "LiveSnapshot | None") -> dict | None:
     return values or None
 
 
-def victory_observation(snapshot: LiveSnapshot, previous: Observation | None = None) -> dict | None:
+def _projected_end(snapshot: LiveSnapshot, previous: Observation, actions: tuple[Action, ...]) -> Observation | None:
+    """仅用于胜利画面。用已证明的雷位及实际发送的动作补齐被遮住的格子。"""
+    screen = snapshot.analysis.recognition.observation
+    flags = set(previous.confirmed_mines)
+    opened = dict(previous.open_clues)
+    opened.update(screen.open_clues)
+    for action in actions:
+        if action.kind is ActionKind.FLAG:
+            flags.add(action.tile_id)
+        elif action.kind is ActionKind.REVEAL:
+            opened.setdefault(action.tile_id, None)
+    tiles = snapshot.analysis.puzzle.tiles
+    if (len(flags) != previous.clue_counts.get("total") or flags.intersection(opened)
+            or flags | set(opened) != {t.id for t in tiles}):
+        return None
+    for tile in tiles:
+        if tile.id in flags:
+            continue
+        value = len(flags.intersection(tile.edges))
+        if opened[tile.id] is not None and opened[tile.id] != value:
+            return None
+        if tile.id not in previous.open_clues and tile.id not in screen.open_clues:
+            opened[tile.id] = value
+    return Observation(opened, previous.clue_counts, frozenset(flags))
+
+
+def victory_observation(snapshot: LiveSnapshot, previous: Observation | None = None,
+                        actions: tuple[Action, ...] = ()) -> dict | None:
     """胜利帧仍有棋盘。仅在终局显示时采用完整可见的旗位，不作为下一轮证明。"""
     recognition = snapshot.analysis.recognition
     screen = recognition.observation
     flags = recognition.flags
     if not recognition.tiles or set(screen.open_clues) | flags != set(recognition.tiles):
+        if previous is not None and actions:
+            final = _projected_end(snapshot, previous, actions)
+            if final is not None:
+                return _observation_summary(final)
         return None
     counts = dict(previous.clue_counts) if previous is not None else {}
     counts.update(screen.clue_counts)
@@ -694,10 +1010,125 @@ def victory_observation(snapshot: LiveSnapshot, previous: Observation | None = N
     return _observation_summary(final, hud=_hud_counts(snapshot))
 
 
+_CONFLICT_LIST_LIMIT = 40
+
+
+def _conflict_delta(delta: dict | None) -> dict | None:
+    """把 ``observation_delta`` 压缩成可写进日志的差异（超长列表只留前 40 项 + 总数）。"""
+    if delta is None:
+        return None
+    added_open = dict(delta.get("added_open") or {})
+    return {
+        "consistent": bool(delta.get("consistent")),
+        "added_open": dict(list(added_open.items())[:_CONFLICT_LIST_LIMIT]),
+        "added_open_total": len(added_open),
+        "removed_open": list(delta.get("removed_open") or [])[:_CONFLICT_LIST_LIMIT],
+        "removed_open_total": len(delta.get("removed_open") or ()),
+        "changed_open": dict(
+            list((delta.get("changed_open") or {}).items())[:_CONFLICT_LIST_LIMIT]
+        ),
+        "changed_open_total": len(delta.get("changed_open") or ()),
+        "added_counts": dict(list((delta.get("added_counts") or {}).items())[:_CONFLICT_LIST_LIMIT]),
+        "removed_counts": list(delta.get("removed_counts") or [])[:_CONFLICT_LIST_LIMIT],
+        "changed_counts": dict(
+            list((delta.get("changed_counts") or {}).items())[:_CONFLICT_LIST_LIMIT]
+        ),
+        "added_mines": len(delta.get("added_mines") or ()),
+        "removed_mines": len(delta.get("removed_mines") or ()),
+    }
+
+
+def conflict_report(
+    *,
+    stage: str,
+    proof: Observation,
+    first: "LiveSnapshot",
+    first_delta: dict | None,
+    current: "LiveSnapshot",
+    current_delta: dict | None,
+    retried: bool,
+    hover_moved: bool | None,
+    victory: "VictoryDetection | None",
+    entries: list[dict],
+) -> dict:
+    """批尾冲突的可核对差异：阶段、两帧差异、涉及格与线索、是否移开光标、终局判定。
+
+    不含截图、不含雷位、不含“答案”：只写公开读数（已翻数字与线索计数）的前后值、
+    涉及的格 ID 与线索 ID，以及每个已发送动作的处置。这两个帧的差异就是判断
+    “是哪一步对不上”的唯一依据，因此不能只留一句 ``inconsistent``。
+    """
+    def frame(snapshot: "LiveSnapshot", delta: dict | None) -> dict:
+        recognition = snapshot.analysis.recognition
+        return {
+            "status": snapshot.status,
+            "trusted": snapshot.trusted,
+            "review": len(recognition.review),
+            "excluded": len(recognition.excluded),
+            "opened": len(recognition.observation.open_clues),
+            "counts": {
+                key: value for key, value in sorted(recognition.observation.clue_counts.items())
+            },
+            "hud": _hud_counts(snapshot),
+            "hud_issues": {
+                key: reading.to_json() for key, reading in recognition.counts.items()
+                if not reading.trusted or reading.hud_value is None
+            },
+            "delta": _conflict_delta(delta),
+        }
+
+    first_frame = frame(first, first_delta)
+    current_frame = frame(current, current_delta)
+    if retried:
+        # 补读一次是否真的改掉了差异：只看“冲突项集合是否变小/变了”。
+        before = first_delta or {}
+        after = current_delta or {}
+        keys = ("removed_open", "changed_open", "removed_counts", "changed_counts")
+        first_frame["conflict_items"] = sum(len(before.get(key) or ()) for key in keys)
+        current_frame["conflict_items"] = sum(len(after.get(key) or ()) for key in keys)
+        current_frame["retry_cleared"] = current_frame["conflict_items"] == 0
+    tiles: set[str] = set()
+    clues: set[str] = set()
+    for delta in (first_delta, current_delta):
+        if not delta:
+            continue
+        tiles |= set(delta.get("removed_open") or ())
+        tiles |= set((delta.get("changed_open") or {}).keys())
+        tiles |= set((delta.get("added_open") or {}).keys())
+        clues |= set(delta.get("removed_counts") or ())
+        clues |= set((delta.get("changed_counts") or {}).keys())
+        clues |= set((delta.get("added_counts") or {}).keys())
+    return {
+        "stage": stage,
+        "retried": retried,
+        "hover_moved": hover_moved,
+        "first_frame": first_frame,
+        "retry_frame": current_frame if retried else None,
+        "tiles": sorted(tiles),
+        "clues": sorted(clues),
+        "victory": None if victory is None else victory.to_json(),
+        "proof": {
+            "opened": len(proof.open_clues),
+            "counts": len(proof.clue_counts),
+            "confirmed_mines": len(proof.confirmed_mines),
+        },
+        "sent_actions": [
+            {
+                "action_id": entry.get("action_id"),
+                "action": entry.get("action"),
+                "disposition": entry.get("disposition"),
+                "tail_state": entry.get("tail_state"),
+            }
+            for entry in entries
+            if entry.get("sent") or entry.get("disposition") in ("confirmed", "sent-unconfirmed")
+        ][:_CONFLICT_LIST_LIMIT],
+    }
+
+
 def _round_summary(result: RoundResult) -> dict:
     return {
         "status": result.status.value,
         "detail": result.detail,
+        "action_count": len(result.actions),
         "actions": [
             {"kind": action.kind.value, "tile_id": action.tile_id} for action in result.actions
         ],
@@ -747,6 +1178,8 @@ class ApplyOutcome:
     stop: str | None = None
     stop_detail: str = ""
     timings: dict = field(default_factory=dict)
+    #: 阶段 2A：首击链路标记（``latency.CHAIN``），只用于性能日志，不参与判断。
+    marks: dict = field(default_factory=dict)
 
     def to_json(self) -> dict:
         return {
@@ -842,6 +1275,17 @@ class LiveAdapter:
             "batch_tail_s": 0.0,
         }
         self._first_capture = True
+        # 阶段 2B-1：连续自动运行复用上一批的批尾整帧。
+        # ``_tail_carry`` 记录"哪一张快照、来自哪一批、当时是否真的可以复用"；
+        # 只要 ``self.snapshot`` 换了对象（refresh / 新抓帧 / 身份失败），复用自动失效。
+        self._tail_carry: dict | None = None
+        self._last_capture_purpose = None
+        #: 每一类真实抓图的次数（计划 / 执行前 / probe / 批尾 / 重试 / 终局 / 绑定）。
+        self.capture_purposes: dict[str, int] = {}
+        #: 复用统计：命中、失效次数与失效原因；性能日志收尾时整包写进 ``end`` 行。
+        self.reuse_stats: dict = {"hits": 0, "misses": 0, "reasons": {}}
+        #: 最近一次复用判定（规划那一轮读它写进 ``round`` 事件）。
+        self.last_reuse: dict | None = None
         # 阶段 7：外部（GUI）可以随时把这里置为返回 True 的回调，批内下一次派发前生效。
         self.cancel: Callable[[], bool] | None = None
         # 阶段 10：最近一次边界整帧的身份核对结果（成功或失败都保留，供事件与日志）。
@@ -849,14 +1293,22 @@ class LiveAdapter:
         # 身份核对失败时保留那张画面，供界面显示与事后定位。
         self.last_identity_snapshot: LiveSnapshot | None = None
         self.review_retry: tuple[LiveSnapshot, bool, LiveSnapshot] | None = None
+        # 最近一次求解的分解（含可见旗重证轮数），性能日志与验收用。
+        self.last_solve_meta: dict = {}
+        #: 阶段 2C：下一次求解是否顺带记录单步解释（只由 ``session.prepare(explain=True)`` 打开）。
+        self.explain_next = False
+        # 阶段 2B-3：本批的提前识别作业（``None`` 表示本批不参与）。
+        self._advance: dict | None = None
+        self._advance_seq = 0
 
     # -- 内部 ---------------------------------------------------------
 
     def identity_stop(self, snapshot: LiveSnapshot, *, allow_reset: bool = False) -> dict | None:
         """核对这张边界整帧是否仍是绑定的那一关；不通过时返回核对结果。"""
-        if victory_visible(snapshot.frame):
+        won = background_victory(snapshot.frame, snapshot.analysis.puzzle, snapshot.analysis.calibration)
+        if won or victory_visible(snapshot.frame):
             self.snapshot, self.solution = snapshot, None
-            self.victory = self.backend.victory(snapshot.frame)
+            self.victory = won or self.backend.victory(snapshot.frame)
             raise SessionStop("victory", "已确认胜利，自动运行已停止")
         checker = getattr(self.backend, "identity_check", None)
         if checker is None:
@@ -879,6 +1331,8 @@ class LiveAdapter:
             self.backend.identity = replace(
                 identity, opened_ids=identity.opened_ids.difference(structure["lost_opened"])
             )
+            # 同关 RESET：此前记下的逐格读数全部作废（棋盘已回到开局画面）。
+            self.invalidate_frames("reset")
             result = checker(snapshot)
         self.last_identity = result
         if result.get("ok"):
@@ -891,38 +1345,357 @@ class LiveAdapter:
         """外部是否请求停止（暂停 / 停止）；只在两次点击之间采样。"""
         return bool(self.cancel is not None and self.cancel())
 
-    def record_snapshot(self, snapshot: LiveSnapshot) -> None:
+    def record_snapshot(self, snapshot: LiveSnapshot, purpose: str = "plan") -> None:
+        """记一次**真实**抓帧与整帧识别。
+
+        复用批尾快照的那一轮**不能**再调用本方法：抓图与识别在那张帧上已经记过一次，
+        再记就是重复计时。``purpose`` 用来分开统计计划 / 执行前 / 批尾 / 重试 / 终局。
+        """
         self.timings_totals["captures"] += 1
+        self._last_capture_purpose = purpose
         self.timings_totals["capture_s"] += snapshot.capture_s
         self.timings_totals["recognize_s"] += snapshot.analyze_s
+        self._count_capture(purpose)
 
-    def solve(self, snapshot: LiveSnapshot) -> Solution:
+    def _count_capture(self, purpose: str) -> None:
+        self.capture_purposes[purpose] = self.capture_purposes.get(purpose, 0) + 1
+
+    # -- 阶段 2B-1：批尾快照复用 -------------------------------------
+
+    def _note_tail(
+        self,
+        snapshot: LiveSnapshot,
+        *,
+        batch_id: str | None,
+        stop: str | None,
+        conflict: bool,
+        victory: bool,
+    ) -> None:
+        """记下这一批的批尾整帧，供下一轮规划**一次性**复用。
+
+        这里只登记事实（哪张帧、哪一批、当时算不算成功收尾）；能不能复用由
+        :meth:`carry_decision` 在下一轮真正要规划时判断。
+        """
+        self._tail_carry = {
+            "snapshot": snapshot,
+            "batch_id": batch_id,
+            "retried": self._last_capture_purpose == "retry",
+            "puzzle_id": self.puzzle.id,
+            "stop": stop,
+            "trusted": snapshot.trusted,
+            "status": snapshot.status,
+            "conflict": bool(conflict),
+            "victory": bool(victory),
+        }
+        if conflict:
+            # 批尾整帧冲突说明画面与读数可能不一致：逐格缓存整份作废。
+            self.invalidate_frames("conflict")
+
+    def invalidate_carry(self, reason: str) -> None:
+        """作废批尾复用（暂停、停止、失焦、换关、几何变化等），并记下原因。"""
+        if self._tail_carry is None:
+            return
+        reasons = self.reuse_stats.setdefault("invalidations", {})
+        reasons[reason] = reasons.get(reason, 0) + 1
+        self._tail_carry = None
+
+    def invalidate_frames(self, reason: str) -> None:
+        """作废逐格增量缓存（阶段 2B-2）；后端不支持时什么都不做。"""
+        invalidate = getattr(self.backend, "invalidate_frames", None)
+        if invalidate is not None:
+            invalidate(reason)
+
+    def force_frames(self, tile_ids) -> None:
+        """把指定格子登记为下一帧必须重读（逐格增量识别）。"""
+        force = getattr(self.backend, "force_frames", None)
+        if force is not None:
+            force(tile_ids)
+
+    # -- 阶段 2B-3：标雷期间提前识别 ------------------------------------
+
+    @property
+    def advance_supported(self) -> bool:
+        """后端是否支持提前识别（测试替身与旧后端没有这一项）。"""
+        return getattr(self.backend, "advance_submit", None) is not None
+
+    def advance_stats(self) -> dict:
+        """整局的提前识别统计（写进 ``end`` 行；没有提交过就是空字典）。"""
+        prefetcher = getattr(self.backend, "prefetcher", None)
+        if prefetcher is None:
+            return {}
+        return prefetcher.stats()
+
+    def _advance_begin(self, outcome: ApplyOutcome, plans) -> None:
+        """决定本批是否值得提前识别：只用「严格先翻后标 + 至少 N 面旗」的批次。
+
+        源帧是**首个标雷动作按下前**那一帧 probe 画面：此时本批的翻开都已按下，之后的
+        变化只有旗子。少于 ``advance_min_flags`` 面旗时重叠窗口太短，不启动。
+        """
+        self._advance = None
+        if not self.advance_supported:
+            return
+        if getattr(self.timings, "advance_mode", "on") == "off":
+            return
+        min_flags = max(1, int(getattr(self.timings, "advance_min_flags", 5) or 1))
+        flags = [index for index, plan in enumerate(plans) if plan.kind is ActionKind.FLAG]
+        if len(flags) < min_flags:
+            return
+        first = flags[0]
+        if flags != list(range(first, len(plans))):
+            # 只有"标雷全部排在最后"（严格先翻后标）时，源帧之后要变的才只有旗子。
+            return
+        previous = plans[first - 1] if first else None
+        expects = previous is not None and previous.kind is ActionKind.REVEAL
+        self._advance_seq += 1
+        self._advance = {
+            "key": f"{outcome.batch_id or 'batch'}#{self._advance_seq}",
+            "index": first,
+            "next": flags[1:],
+            "flags": [plans[index].tile_id for index in flags],
+            "expect_opened": previous.tile_id if expects else None,
+            "submitted": False,
+            "detail": "",
+            "done": False,
+        }
+
+    def _advance_try(self, probe) -> None:
+        """在首个标雷动作的 probe 帧上启动后台预读（只提交一次，不阻塞点击）。"""
+        job = self._advance
+        if job is None or job["submitted"]:
+            return
+        frame = getattr(probe, "frame", None)
+        if frame is None:
+            job["detail"] = "no-frame"
+            return
+        reason = self.backend.advance_submit(
+            job["key"],
+            frame,
+            skip=job["flags"],
+            expect_opened=job["expect_opened"],
+        )
+        if not reason:
+            job["submitted"] = True
+            job["detail"] = "submitted"
+            return
+        job["detail"] = reason
+        # 在途任务还没结束（上一批太近）：挪到下一个标雷动作的 probe 再试一次。
+        if job["next"]:
+            job["index"] = job["next"].pop(0)
+        else:
+            job["detail"] = f"{reason}:give-up"
+
+    def _advance_cancel(self, reason: str) -> None:
+        """作废本批作业（暂停、停止、失焦、换关、批次提前结束）。"""
+        job = self._advance
+        self._advance = None
+        if job is None:
+            return
+        cancel = getattr(self.backend, "cancel_advance", None)
+        if cancel is not None:
+            cancel(reason)
+
+    def _advance_merge(self, snapshot: LiveSnapshot) -> dict | None:
+        """把这一批的提前识别结果整理成日志块（并入批尾识别结果）。"""
+        job = self._advance
+        self._advance = None
+        if job is None:
+            return None
+        block: dict = {
+            "key": job["key"],
+            "index": job["index"],
+            "submitted": job["submitted"],
+            "detail": job["detail"] or None,
+            "flags": len(job["flags"]),
+            "expect_opened": job["expect_opened"],
+            # 借用的是批内已抓过的 probe 画面：本阶段不额外抓图。
+            "extra_captures": 0,
+        }
+        harvest = getattr(self.backend, "last_advance", None)
+        if harvest is not None:
+            block.update(
+                {
+                    "status": harvest.status,
+                    "candidates": harvest.tiles,
+                    "matched": harvest.matched,
+                    "mismatched": harvest.mismatched,
+                    "waited_ms": round(harvest.waited_ms, 3),
+                    "thread_ms": round(harvest.thread_ms, 3),
+                    "sample_ms": round(harvest.sample_ms, 3),
+                    "classify_ms": round(harvest.classify_ms, 3),
+                    "source_ready": harvest.source_ready,
+                }
+            )
+        recorded = getattr(snapshot.analysis.recognition, "advance", None) or {}
+        block["used"] = int(recorded.get("used") or 0)
+        block["declined"] = recorded.get("declined")
+        return block
+
+
+    def carry_decision(self) -> tuple[LiveSnapshot | None, str]:
+        """上一批的批尾整帧能否用于下一轮规划（只读；返回 ``(快照, 失效原因)``）。"""
+        carry = self._tail_carry
+        if carry is None:
+            return None, "no-tail"
+        snapshot: LiveSnapshot = carry["snapshot"]
+        if self.snapshot is not snapshot:
+            return None, "replaced"
+        if carry.get("puzzle_id") != self.puzzle.id:
+            return None, "level-changed"
+        if not self.timings.carry_tail:
+            return None, "disabled"
+        if carry.get("stop"):
+            return None, f"stop:{carry['stop']}"
+        if not carry.get("trusted"):
+            return None, f"untrusted:{carry.get('status')}"
+        if carry.get("conflict"):
+            return None, "conflict"
+        if carry.get("victory"):
+            return None, "victory"
+        if carry.get("retried"):
+            return None, "retry"
+        if self.cancelled():
+            return None, "cancelled"
+        if snapshot.captured_at <= 0.0:
+            return None, "unknown-age"
+        age = latency.now() - snapshot.captured_at
+        if age > max(0.0, float(self.timings.carry_max_age)):
+            return None, "stale"
+        return snapshot, ""
+
+    def _note_reuse(self, hit: bool, reason: str = "", **extra) -> None:
+        """记一次复用判定（命中 / 失效原因），供性能日志汇总。"""
+        key = "hits" if hit else "misses"
+        self.reuse_stats[key] = self.reuse_stats.get(key, 0) + 1
+        if not hit and reason:
+            reasons = self.reuse_stats.setdefault("reasons", {})
+            reasons[reason] = reasons.get(reason, 0) + 1
+        record = {"hit": hit}
+        if reason:
+            record["reason"] = reason
+        record.update(extra)
+        self.last_reuse = record
+
+    def _observe_carried(self, snapshot: LiveSnapshot) -> Observation:
+        """用上一批的批尾整帧规划这一轮。
+
+        复用帧仍要做身份核对（跳过抓图不等于跳过核对）；核对不通过就退回新抓帧，
+        让原有流程按同样规则停下——复用是优化，不允许新增停机路径。
+        """
+        carry = self._tail_carry or {}
+        age = max(0.0, latency.now() - snapshot.captured_at)
+        # 一次性消费：同一张帧不得连续规划两轮。
+        self._tail_carry = None
+        try:
+            identity = self.identity_stop(snapshot)
+        except SessionStop:
+            # 胜利画面：照常停下来，不因为走了复用分支而压掉终局事件。
+            self._note_reuse(False, "victory-frame", age_ms=round(age * 1000.0, 3))
+            raise
+        if identity is not None:
+            # 身份不成立：不在这里停机，退回新抓帧由原流程处理（它会再核对一次）。
+            self._note_reuse(
+                False, f"identity:{identity.get('code')}", age_ms=round(age * 1000.0, 3)
+            )
+            self.snapshot, self.solution = None, None
+            return self.observe()
+        # 解一定要重算：只复用像素与识别结果，不复用旧计划或旧证明。
+        self.solution = self.solve(snapshot)
+        result = self.solution.result
+        if result.status is not RoundStatus.PROGRESS or not result.actions:
+            # 无动作时不会走派发前的现场重验。先用新帧确认，再决定是否停机。
+            self._note_reuse(False, "terminal-recheck", age_ms=round(age * 1000.0, 3))
+            self.snapshot, self.solution = None, None
+            return self.observe()
+        self._note_reuse(
+            True,
+            source_batch=carry.get("batch_id"),
+            age_ms=round(age * 1000.0, 3),
+        )
+        return self.solution.observation
+
+    def solve(self, snapshot: LiveSnapshot, *, explain: bool | None = None) -> Solution:
         started = time.perf_counter()
+        # 阶段 2C：只有单步请求会打开解释记录；该标记只消费一次，现场重证不受影响。
+        if explain is None:
+            explain = bool(getattr(self, "explain_next", False))
+            self.explain_next = False
         # 可信整帧只沿用仍有旗的已证明雷。RESET 或手动去旗后重新求证。
         if snapshot.trusted:
             self.confirmed_mines.intersection_update(snapshot.analysis.recognition.flags)
+        trace: dict = {}
         observation, result = solve_snapshot(
             self.puzzle,
             snapshot.analysis,
             time_limit=self.time_limit,
             confirmed_mines=frozenset(self.confirmed_mines),
+            trace=trace,
+            explain=explain,
         )
         elapsed = time.perf_counter() - started
         self.timings_totals["solve_s"] += elapsed
         self.timings_totals["solves"] += 1
+        self.timings_totals["propagation_actions"] = (
+            self.timings_totals.get("propagation_actions", 0) + result.propagation_actions
+        )
+        self.timings_totals["exact_actions"] = (
+            self.timings_totals.get("exact_actions", 0) + result.exact_actions
+        )
+        self.timings_totals["model_calls"] = (
+            self.timings_totals.get("model_calls", 0) + result.model_calls
+        )
+        self.last_solve_meta = dict(trace)
+        self.last_solve_meta.update(
+            {
+                "solve_s": round(elapsed, 4),
+                "status": result.status.value,
+                "candidates": len(result.actions),
+                "propagation_actions": result.propagation_actions,
+                "exact_actions": result.exact_actions,
+                "frontier_tiles": result.frontier_tiles,
+                "model_calls": result.model_calls,
+                "stages_ms": result.stages_ms,
+            }
+        )
         self.confirmed_mines = set(observation.confirmed_mines)
         return Solution(snapshot, observation, result, elapsed)
 
-    def _capture(self, *, focus: bool, settle: float = 0.0, recheck: bool = True) -> LiveSnapshot:
-        snapshot = self.backend.capture(focus=focus, settle=settle)
-        self.record_snapshot(snapshot)
+    def _check_frame_audit(self, snapshot: LiveSnapshot) -> None:
+        # 复用错误已经由同帧全读证实，悬停补读不能撤销本次停机。
+        info = snapshot.analysis.recognition.incremental or {}
+        audit = info.get("audit") or {}
+        if not audit.get("diff_tiles") or info.get("mode") == "compare":
+            return
+        self.invalidate_frames("incremental-audit")
+        self.invalidate_carry("incremental-audit")
+        raise SessionStop(
+            "incremental-audit",
+            f"增量抽检与全读不一致 {audit['diff_tiles']} 格，已停止派发。"
+            f"样例 {audit.get('diff_samples', [])}",
+        )
+
+    def _capture(
+        self,
+        *,
+        focus: bool,
+        settle: float = 0.0,
+        recheck: bool = True,
+        purpose: str = "plan",
+        advance_key: str | None = None,
+    ) -> LiveSnapshot:
+        if advance_key is not None and self.advance_supported:
+            snapshot = self.backend.capture(focus=focus, settle=settle, advance_key=advance_key)
+        else:
+            snapshot = self.backend.capture(focus=focus, settle=settle)
+        self.record_snapshot(snapshot, purpose)
+        self._check_frame_audit(snapshot)
         if (recheck and snapshot.status == "needs-review" and not self.cancelled()
-                and not victory_visible(snapshot.frame)):
+                and not self.backend.victory(snapshot.frame).confirmed):
             # 常规重试耗尽后只补读一次。只在光标仍停在异常格中心时解除悬停。
             clear_hover = getattr(self.backend, "clear_review_hover", None)
             moved = bool(clear_hover and clear_hover(snapshot))
             retry = self.backend.capture(focus=False, settle=0.45)
-            self.record_snapshot(retry)
+            self.record_snapshot(retry, "retry")
+            self._check_frame_audit(retry)
             self.review_retry = (snapshot, moved, retry)
             return retry
         return snapshot
@@ -931,20 +1704,36 @@ class LiveAdapter:
 
     def refresh(self) -> None:
         """丢弃缓存快照/解，下一次 ``observe`` 重新抓帧识别（预览前调用）。"""
+        self.invalidate_carry("refresh")
+        # 手动预览要看到的是「现场全读」，不能拿上一帧的逐格读数凑出来。
+        self.invalidate_frames("refresh")
         self.snapshot = None
         self.solution = None
 
-    def observe(self) -> Observation:
+    def observe(self, *, carry: bool = False) -> Observation:
+        """取当前观察（必要时抓帧识别）。
+
+        ``carry=True`` 只在连续自动运行里用：先问 :meth:`carry_decision` 能不能复用
+        上一批的批尾整帧；不能就退回"新抓一张"的原流程，并把失效原因记进复用统计。
+        """
+        if carry:
+            carried, reason = self.carry_decision()
+            if carried is not None:
+                return self._observe_carried(carried)
+            self._note_reuse(False, reason)
+            # 失效就与 ``refresh()`` 等价：丢掉旧快照，按原流程抓新帧。
+            self._tail_carry = None
+            self.snapshot, self.solution = None, None
         if self.snapshot is None:
             taker = getattr(self.backend, "take_seed", None)
             seeded = None if taker is None else taker()
             if seeded is not None:
                 # 绑定阶段抓到的整帧已在入口核对过身份，直接复用，不再多抓一张。
                 self._first_capture = False
-                self.record_snapshot(seeded)
+                self.record_snapshot(seeded, "bind")
                 self.snapshot = seeded
             else:
-                captured = self._capture(focus=self._first_capture)
+                captured = self._capture(focus=self._first_capture, purpose="plan")
                 self._first_capture = False
                 identity = self.identity_stop(captured, allow_reset=True)
                 if identity is not None:
@@ -962,8 +1751,14 @@ class LiveAdapter:
         action_ids: list[str | None] | None = None,
         batch_id: str | None = None,
         proof_id: str | None = None,
+        marks: dict | None = None,
     ) -> None:
-        """执行一次动作或一个批次。批次里每个动作都来自同一份证明快照。"""
+        """执行一次动作或一个批次。批次里每个动作都来自同一份证明快照。
+
+        ``marks`` 是首击链路标记（见 :mod:`tametsi.live.latency`）：控制器把“计划生成”
+        与 GUI 侧的“收到计划 / 提交绘制 / 提交派发”放进去，这里补上适配器与输入侧，
+        最后写进性能日志。它只用于计时，不参与任何判断。
+        """
         if action_ids is None or len(action_ids) != len(actions):
             action_ids = [None] * len(actions)
         outcome = ApplyOutcome(
@@ -971,8 +1766,12 @@ class LiveAdapter:
             batch_id=batch_id,
             proof_id=proof_id,
             batch=len(actions) > 1,
+            marks={} if marks is None else marks,
         )
         self.last_apply = outcome
+        # 阶段 2B-3：每次派发都从「本批没有提前识别作业」开始；单步永远不会启动它。
+        self._advance = None
+        latency.mark(outcome.marks, "apply")
         if self.solution is None or self.snapshot is None:
             raise AdapterError("还没有可用的可信观察")
         if not self.execute:
@@ -1010,7 +1809,7 @@ class LiveAdapter:
 
         # 1) 点击前：最新截图 → 整帧识别 → 重新校验完整观察
         try:
-            fresh = self._capture(focus=False)
+            fresh = self._capture(focus=False, purpose="verify")
         except SessionStop as exc:
             outcome.stop = exc.code
             outcome.stop_detail = f"点击前抓取失败：{exc.detail}"
@@ -1018,8 +1817,12 @@ class LiveAdapter:
         outcome.verified_snapshot = fresh
         outcome.timings["verify_capture_s"] = round(fresh.capture_s, 4)
         outcome.timings["verify_recognize_s"] = round(fresh.analyze_s, 4)
+        outcome.timings["verify_recognition"] = dict(fresh.analysis.recognition.timings or {})
+        outcome.timings["verify_incremental"] = dict(fresh.analysis.recognition.incremental or {})
+        latency.mark(outcome.marks, "verify")
         outcome.verification = {"snapshot_status": fresh.status, "trusted": fresh.trusted}
         identity = self.identity_stop(fresh)
+        latency.mark(outcome.marks, "identity")
         if identity is not None:
             # 阶段 10：画面身份不成立（切关 / 退回菜单 / 结构不符）：一个点击都不发。
             outcome.stop = identity["code"]
@@ -1036,6 +1839,7 @@ class LiveAdapter:
             return
 
         fresh_solution = self.solve(fresh)
+        latency.mark(outcome.marks, "solve")
         outcome.before_solution = fresh_solution
         outcome.observation_before = fresh_solution.observation
         outcome.hud_before = _hud_counts(fresh)
@@ -1078,6 +1882,7 @@ class LiveAdapter:
             outcome.stop = "solver"
             outcome.stop_detail = str(exc)
             return
+        latency.mark(outcome.marks, "planned")
         if plan.kind != requested.kind or plan.tile_id != requested.tile_id:
             outcome.stop = "action-unproven"
             outcome.stop_detail = (
@@ -1087,6 +1892,7 @@ class LiveAdapter:
             return
         checks, _reading = self.backend.preflight(plan, fresh)
         outcome.checks = [check.to_json() for check in checks]
+        latency.mark(outcome.marks, "preflight")
         if not all(check.ok for check in checks):
             outcome.stop = "preflight"
             outcome.stop_detail = "; ".join(
@@ -1101,6 +1907,8 @@ class LiveAdapter:
                 None if before_reading is None else before_reading.state.value
             )
             outcome.safety = plan.safety
+            # 手动撤旗会改掉这一格的画面状态，逐格缓存在这里整份作废。
+            self.invalidate_frames("unflag")
         if self.cancelled():
             outcome.stop = "cancelled"
             outcome.stop_detail = "预检已通过，但收到暂停/停止请求；未发送点击"
@@ -1118,9 +1926,11 @@ class LiveAdapter:
             outcome.verification["press_target"] = getattr(self.backend, "last_press_target", None)
             return
         outcome.verification["press_target"] = getattr(self.backend, "last_press_target", None)
-        press = stamped[0] if stamped else time.monotonic()
+        press = stamped[0] if stamped else latency.now()
         outcome.presses = [press]
-        outcome.timings["press_monotonic"] = round(press, 4)
+        outcome.timings["press_t"] = round(press, 4)
+        outcome.marks.setdefault("press", press)
+        outcome.marks.setdefault("last", press)
         outcome.executed = True
         outcome.action = requested
         outcome.click = {
@@ -1168,6 +1978,7 @@ class LiveAdapter:
                         if attempt == 0
                         else self.timings.after_retry_settle
                     ),
+                    purpose="tail" if attempt == 0 else "retry",
                 )
             except SessionStop as exc:
                 outcome.stop = exc.code
@@ -1186,8 +1997,11 @@ class LiveAdapter:
         outcome.victory = victory
         outcome.timings["after_capture_s"] = round(capture_total, 4)
         outcome.timings["after_recognize_s"] = round(recognize_total, 4)
+        outcome.timings["after_recognition"] = dict(after.analysis.recognition.timings or {})
+        outcome.timings["after_incremental"] = dict(after.analysis.recognition.incremental or {})
+        latency.mark(outcome.marks, "tail")
         if victory is not None and victory.confirmed:
-            outcome.observation_after = victory_observation(after, outcome.observation_before)
+            outcome.observation_after = victory_observation(after, fresh_solution.observation, (requested,))
             self.snapshot, self.solution = after, None
             return
         if feedback.result in ("timeout", "victory"):
@@ -1244,6 +2058,17 @@ class LiveAdapter:
         )
         self.confirmed_mines = set(new_observation.confirmed_mines)
         self.snapshot, self.solution = after, None
+        # 阶段 2B-1：单步干净收尾的点击后整帧同样可以给下一轮规划复用一次。
+        # 上面的各个 return 分支都带着 stop / 未确认的语义，不会登记到这里。
+        self._note_tail(
+            after,
+            batch_id=outcome.batch_id,
+            stop=outcome.stop,
+            conflict=bool(outcome.verification.get("conflict")),
+            victory=False,
+        )
+        # 阶段 2B-2：这一步点过的格下一帧必须重读。
+        self.force_frames([plan.tile_id])
 
     # -- 批次执行（阶段 5） -------------------------------------------
 
@@ -1256,10 +2081,13 @@ class LiveAdapter:
         """同一份证明快照的一批动作：一次完整验证 → 近连续点击 → 一次整帧确认。"""
         outcome.action = batch[0]
         outcome.action_id = action_ids[0] if action_ids else None
+        if any(action.kind is ActionKind.UNFLAG for action in batch):
+            # 手动撤旗会改掉目标格的画面状态；逐格缓存不能在撤旗之后继续沿用。
+            self.invalidate_frames("unflag")
 
         # 1) 批次开始前只做一次完整验证，并冻结同一份证明快照。
         try:
-            fresh = self._capture(focus=False)
+            fresh = self._capture(focus=False, purpose="verify")
         except SessionStop as exc:
             outcome.stop = exc.code
             outcome.stop_detail = f"批次验证抓取失败：{exc.detail}"
@@ -1267,12 +2095,16 @@ class LiveAdapter:
         outcome.verified_snapshot = fresh
         outcome.timings["verify_capture_s"] = round(fresh.capture_s, 4)
         outcome.timings["verify_recognize_s"] = round(fresh.analyze_s, 4)
+        outcome.timings["verify_recognition"] = dict(fresh.analysis.recognition.timings or {})
+        outcome.timings["verify_incremental"] = dict(fresh.analysis.recognition.incremental or {})
+        latency.mark(outcome.marks, "verify")
         outcome.verification = {
             "snapshot_status": fresh.status,
             "trusted": fresh.trusted,
             "mode": "batch",
         }
         identity = self.identity_stop(fresh)
+        latency.mark(outcome.marks, "identity")
         if identity is not None:
             # 阶段 10：批次开始前身份就不成立：整批取消，一个点击都不派发。
             outcome.stop = identity["code"]
@@ -1288,6 +2120,7 @@ class LiveAdapter:
             )
             return
         proof = self.solve(fresh)
+        latency.mark(outcome.marks, "solve")
         outcome.before_solution = proof
         outcome.observation_before = proof.observation
         outcome.hud_before = _hud_counts(fresh)
@@ -1333,16 +2166,28 @@ class LiveAdapter:
             outcome.stop = "solver"
             outcome.stop_detail = str(exc)
             return
+        latency.mark(outcome.marks, "planned")
         checks: list[dict] = []
         failed: list[str] = []
-        for plan in plans:
-            plan_checks, _reading = self.backend.preflight(plan, fresh)
+        # 阶段 2A：同一帧上一批计划共用一次窗口级核对与同一份背景色/逐格读数，
+        # 不再对每个目标重做 ``find_window`` 与全图 ``np.unique``。
+        started = time.perf_counter()
+        many = getattr(self.backend, "preflight_many", None)
+        groups = (
+            many(tuple(plans), fresh)
+            if many is not None
+            else [self.backend.preflight(plan, fresh) for plan in plans]
+        )
+        for plan, (plan_checks, _reading) in zip(plans, groups):
             checks.extend(check.to_json() for check in plan_checks)
             failed.extend(
                 f"{plan.tile_id}/{check.name}: {check.detail}"
                 for check in plan_checks
                 if not check.ok
             )
+        outcome.timings["preflight_s"] = round(time.perf_counter() - started, 4)
+        outcome.timings["preflight_targets"] = len(plans)
+        latency.mark(outcome.marks, "preflight")
         outcome.checks = checks
         if failed:
             outcome.stop = "preflight"
@@ -1352,6 +2197,9 @@ class LiveAdapter:
             f"{plan.kind.value}:{plan.tile_id}" for plan in plans
         ]
         outcome.verification["proof_candidates"] = len(proof.result.actions)
+        # 阶段 2B-3：本批若满足「先翻后标 + 至少 N 面旗」，在首个标雷动作的 probe 帧上
+        # 启动一次后台预读（只读格子，不读 HUD/计数/线索，不调求解器）。
+        self._advance_begin(outcome, plans)
 
         # 3) 批内派发：每次只做轻量窗口/目标核对，然后点击。
         sent_pairs: list[tuple[Action, StepPlan]] = []
@@ -1369,7 +2217,7 @@ class LiveAdapter:
                     "confirmed": None,
                     "click": None,
                     "probe": None,
-                    "press_monotonic": None,
+                    "press_t": None,
                     "press_offset_s": None,
                     "press_interval_s": None,
                 }
@@ -1383,6 +2231,8 @@ class LiveAdapter:
                     "未派发的点击已取消"
                 )
                 break
+            # 批内探测各自抓一帧裸画面（不做整帧识别），单独计数，不混进"整帧抓图"。
+            self._count_capture("probe")
             try:
                 probe = self.backend.probe(plan)
             except SessionStop as exc:
@@ -1392,6 +2242,9 @@ class LiveAdapter:
                 )
                 break
             entry["probe"] = probe.to_json()
+            if index == 0:
+                # 第一格探测完成：计划到首击之间的最后一段。
+                latency.mark(outcome.marks, "probe")
             self.timings_totals["probes"] += 1
             self.timings_totals["probe_capture_s"] += probe.capture_s
             self.timings_totals["probe_read_s"] += probe.read_s
@@ -1401,6 +2254,9 @@ class LiveAdapter:
                     f"目标格 {plan.tile_id} 的轻量核对失败：{probe.detail}；已停止派发后续点击"
                 )
                 break
+            if self._advance is not None and index == self._advance["index"]:
+                # 严格在「这一次按下之前」提交：这一帧画面还没有本批红格的新旗子。
+                self._advance_try(probe)
             reading = probe.reading
             state = None if reading is None else reading.state
             # 前一次翻格可能已经自动带开这一格：跳过，不再点击它。
@@ -1427,9 +2283,9 @@ class LiveAdapter:
                     "已停止派发后续点击"
                 )
                 break
-            # 相邻两次“实际按下”的节拍由 batch_interval 控制。
+            # 相邻两次“实际按下”的节拍由 batch_interval 控制（与 on_press 同一时钟）。
             if self.timings.batch_interval > 0 and outcome.presses:
-                delay = outcome.presses[-1] + self.timings.batch_interval - time.monotonic()
+                delay = outcome.presses[-1] + self.timings.batch_interval - latency.now()
                 if delay > 0:
                     time.sleep(delay)
             stamped: list[float] = []
@@ -1444,12 +2300,12 @@ class LiveAdapter:
                 )
                 break
             entry["press_target"] = getattr(self.backend, "last_press_target", None)
-            press = stamped[0] if stamped else time.monotonic()
+            press = stamped[0] if stamped else latency.now()
             previous = outcome.presses[-1] if outcome.presses else None
             outcome.presses.append(press)
             entry["disposition"] = "sent"
             entry["sent"] = True
-            entry["press_monotonic"] = round(press, 4)
+            entry["press_t"] = round(press, 4)
             entry["press_offset_s"] = round(press - outcome.presses[0], 4)
             entry["press_interval_s"] = (
                 None if previous is None else round(press - previous, 4)
@@ -1462,16 +2318,20 @@ class LiveAdapter:
                 "client_point": [round(value, 2) for value in plan.client_point],
                 "source_point": [round(value, 3) for value in plan.source_point],
             }
+            outcome.marks.setdefault("press", press)
+            outcome.marks["last"] = press
             sent_pairs.append((action, plan))
         self._summarize_batch(outcome, entries)
 
         # 4) 失焦/窗口变化/输入失败：不追加点击，直接交给控制器处理。
         if outcome.stop and not sent_pairs:
             # 一个都没点出去：棋盘没变，冻结的证明快照仍然有效，恢复后可直接复用。
+            self._advance_cancel(outcome.stop)
             self.snapshot, self.solution = fresh, proof
             return
         if outcome.stop in ("lost-focus", "window-changed", "input"):
             # 已经点出去一部分：观察必须重新抓取，不能带着旧证明继续。
+            self._advance_cancel(outcome.stop)
             self.snapshot, self.solution = None, None
             return
 
@@ -1518,11 +2378,17 @@ class LiveAdapter:
         sent_pairs: list[tuple[Action, StepPlan]],
     ) -> None:
         """批尾共用整帧；已知信息冲突时先消除悬停、补读一次，再逐动作确认。"""
-        tail_started = time.monotonic()
+        tail_started = latency.now()
         after: LiveSnapshot | None = None
         victory: VictoryDetection | None = None
         capture_total = 0.0
         recognize_total = 0.0
+        conflict_first: LiveSnapshot | None = None
+        conflict_first_delta: dict | None = None
+        hover_moved: bool | None = None
+        retried = False
+        advance_key = None if self._advance is None else self._advance["key"]
+        sent_actions = tuple(action for action, _ in sent_pairs)
         for attempt in range(max(1, self.timings.after_attempts)):
             if attempt:
                 time.sleep(self.timings.after_retry_delay)
@@ -1535,10 +2401,14 @@ class LiveAdapter:
                         if attempt == 0
                         else self.timings.after_retry_settle
                     ),
+                    purpose="tail" if attempt == 0 else "retry",
+                    # 只有第一次批尾抓图带批次键：候选只属于这一批的这一帧。
+                    advance_key=advance_key if attempt == 0 else None,
                 )
             except SessionStop as exc:
                 outcome.stop = exc.code
                 outcome.stop_detail = f"批尾重新抓取失败：{exc.detail}"
+                self._advance_cancel(exc.code)
                 self.snapshot, self.solution = None, None
                 return
             capture_total += after.capture_s
@@ -1555,19 +2425,23 @@ class LiveAdapter:
         after_delta = observation_delta(proof.observation, after.analysis.recognition.observation)
         if (not after_delta["consistent"] and sent_pairs and not outcome.stop
                 and not self.cancelled() and after.trusted and not victory.confirmed):
+            conflict_first, conflict_first_delta = after, after_delta
             last_click = next(tuple(e["click"]["screen_point"]) for e in reversed(outcome.entries)
                               if e["disposition"] == "sent")
             clear_hover = getattr(self.backend, "clear_batch_hover", None)
-            outcome.verification["hover_retry"] = {
-                "moved": bool(clear_hover and clear_hover(after, last_click))
-            }
+            hover_moved = bool(clear_hover and clear_hover(after, last_click))
+            outcome.verification["hover_retry"] = {"moved": hover_moved}
             try:
-                after = self._capture(focus=False, settle=0.45, recheck=False)
+                after = self._capture(
+                    focus=False, settle=0.45, recheck=False, purpose="retry"
+                )
             except SessionStop as exc:
                 outcome.stop = exc.code
                 outcome.stop_detail = f"批尾解除悬停后重新抓取失败：{exc.detail}"
+                self._advance_cancel(exc.code)
                 self.snapshot, self.solution = None, None
                 return
+            retried = True
             capture_total += after.capture_s
             recognize_total += after.analyze_s
             victory = self.backend.victory(after.frame)
@@ -1575,19 +2449,27 @@ class LiveAdapter:
             after_delta = observation_delta(proof.observation, after.analysis.recognition.observation)
         outcome.after_snapshot = after
         outcome.victory = victory
+        # 阶段 2B-3：把这一批的提前识别结果（候选、命中、等待、拒绝原因）写进批次耗时。
+        advance_block = self._advance_merge(after)
+        if advance_block is not None:
+            outcome.timings["advance"] = advance_block
         outcome.timings["after_capture_s"] = round(capture_total, 4)
         outcome.timings["after_recognize_s"] = round(recognize_total, 4)
+        outcome.timings["after_recognition"] = dict(after.analysis.recognition.timings or {})
+        outcome.timings["after_incremental"] = dict(after.analysis.recognition.incremental or {})
         if outcome.presses:
-            tail_confirm = time.monotonic() - outcome.presses[-1]
+            tail_confirm = latency.now() - outcome.presses[-1]
             outcome.tail_confirm_s = round(tail_confirm, 4)
             outcome.timings["tail_confirm_s"] = outcome.tail_confirm_s
             self.timings_totals["batch_tail_s"] += tail_confirm
         else:  # pragma: no cover - 只有全部跳过时才会走到
-            outcome.timings["tail_confirm_s"] = round(time.monotonic() - tail_started, 4)
+            outcome.timings["tail_confirm_s"] = round(latency.now() - tail_started, 4)
+        latency.mark(outcome.marks, "tail")
         if victory is not None and victory.confirmed:
-            outcome.observation_after = victory_observation(after, outcome.observation_before)
+            outcome.observation_after = victory_observation(after, proof.observation, sent_actions)
             outcome.stop = None
             outcome.stop_detail = ""
+            outcome.timings["batch_end"] = "victory"
             self.snapshot, self.solution = after, None
             return
 
@@ -1637,6 +2519,19 @@ class LiveAdapter:
         if not after_delta["consistent"]:
             outcome.stop = "inconsistent"
             outcome.stop_detail = "批尾整帧丢失或改写了已确认的线索或格子状态"
+            # 阶段 2A：把两帧差异写清楚（不写截图、不写雷位），供事后定位到格/线索。
+            outcome.verification["conflict"] = conflict_report(
+                stage="tail-hover-retry" if retried else "tail-first-frame",
+                proof=proof.observation,
+                first=conflict_first if conflict_first is not None else after,
+                first_delta=conflict_first_delta if retried else after_delta,
+                current=after,
+                current_delta=after_delta,
+                retried=retried,
+                hover_moved=hover_moved,
+                victory=victory,
+                entries=outcome.entries,
+            )
         else:
             try:
                 changes = confirmed_changes(
@@ -1646,6 +2541,18 @@ class LiveAdapter:
             except AdapterError as exc:
                 outcome.stop = "inconsistent"
                 outcome.stop_detail = str(exc)
+                outcome.verification["conflict"] = conflict_report(
+                    stage="tail-confirmed-changes",
+                    proof=proof.observation,
+                    first=after,
+                    first_delta=after_delta,
+                    current=after,
+                    current_delta=after_delta,
+                    retried=retried,
+                    hover_moved=hover_moved,
+                    victory=victory,
+                    entries=outcome.entries,
+                )
         outcome.observation_after = _observation_summary(new_observation, hud=_hud_counts(after))
         self.confirmed_mines = set(new_observation.confirmed_mines)
         self.snapshot, self.solution = after, None
@@ -1657,6 +2564,7 @@ class LiveAdapter:
                 f"{after.status}（待复核 {len(after.analysis.recognition.review)} 项，"
                 f"扣下读数 {len(after.analysis.recognition.excluded)} 项）；暂停，等待人工确认"
             )
+            outcome.timings["batch_end"] = "after-review"
             return
         if unconfirmed and not outcome.stop:
             outcome.stop = "batch-unconfirmed"
@@ -1664,6 +2572,19 @@ class LiveAdapter:
                 f"批尾整帧没有确认 {len(unconfirmed)} 个已发送动作："
                 + ", ".join(unconfirmed)
             )
+        # 整批为什么结束：胜利、某个停止码，或全部确认。性能日志与验收按这一项归因。
+        outcome.timings["batch_end"] = outcome.stop or "confirmed"
+        # 阶段 2B-1：只有"整批干净收尾"的批尾整帧才允许给下一轮规划复用一次；
+        # 冲突、未确认、待复核、身份问题都在这里带 stop 登记，下一轮不会拿到它。
+        self._note_tail(
+            after,
+            batch_id=outcome.batch_id,
+            stop=outcome.stop,
+            conflict=bool(outcome.verification.get("conflict")),
+            victory=False,
+        )
+        # 阶段 2B-2：本批点过的格下一帧必须重读，不拿上一帧的读数顶替。
+        self.force_frames([action.tile_id for action in outcome.requested])
 
     def completed(self) -> bool:
         if self.snapshot is None:
@@ -1691,7 +2612,7 @@ class LiveAdapter:
 
     def _safe_capture(self) -> LiveSnapshot | None:
         try:
-            return self._capture(focus=False, settle=0.0)
+            return self._capture(focus=False, settle=0.0, purpose="final")
         except SessionStop:
             return None
 
@@ -1906,7 +2827,9 @@ def _build_batch_steps(start: int, outcome: ApplyOutcome) -> list[RunStep]:
                 verification=outcome.verification,
                 checks=outcome.checks,
                 timings={
-                    "press_monotonic": entry.get("press_monotonic"),
+                    # 2A 起按下的时间戳是 ``perf_counter``（``latency.now()``），
+                    # 与计划/GUI/预检同一时钟；旧键名 ``press_monotonic`` 不再沿用。
+                    "press_t": entry.get("press_t"),
                     "press_offset_s": entry.get("press_offset_s"),
                     "press_interval_s": entry.get("press_interval_s"),
                     "probe_capture_s": (entry.get("probe") or {}).get("capture_s"),
@@ -1971,6 +2894,13 @@ def _percentile(values: list[float], ratio: float) -> float:
     return ordered[index]
 
 
+def _press_t(step) -> float | None:
+    """一次按下的时钟读数；旧轨迹里这个键叫 ``press_monotonic``。"""
+    timings = getattr(step, "timings", None) or {}
+    value = timings.get("press_t", timings.get("press_monotonic"))
+    return None if value is None else float(value)
+
+
 def _finalize(report: RunReport, adapter: LiveAdapter, started: float) -> None:
     timings = dict(adapter.timings_totals)
     timings["total_s"] = round(time.monotonic() - started, 3)
@@ -2017,11 +2947,11 @@ def _finalize(report: RunReport, adapter: LiveAdapter, started: float) -> None:
         timings["confirm_p95_s"] = round(_percentile(latencies, 0.95), 3)
         timings["confirm_max_s"] = round(max(latencies), 3)
     timings["confirm_samples"] = len(latencies)
-    # 整段运行的首击→末击（单步与批量同口径）。
+    # 整段运行的首击→末击（单步与批量同口径）。旧轨迹里这一列叫 ``press_monotonic``。
     presses = [
-        float(step.timings["press_monotonic"])
+        float(_press_t(step))
         for step in report.steps
-        if step.timings.get("press_monotonic") is not None
+        if _press_t(step) is not None
     ]
     if presses:
         timings["first_press_s"] = round(presses[0], 4)
@@ -2166,6 +3096,7 @@ def run_continuous(
         timings=timing,
     )
     adapter = controller.adapter
+    controller.begin_run("execute" if execute else "preview")
     try:
         event = controller.prepare(limit=max(1, max_actions))
         if adapter.snapshot is not None:
@@ -2328,6 +3259,15 @@ def run_continuous(
         report.events = list(controller.events)
         report.pauses = [item for item in report.events if item.get("type") == "pause"]
         _finalize(report, adapter, started)
+        # 一局结束就落盘（成功、异常、停止都写 end 行）；写失败只影响日志本身。
+        # 文件路径要在 ``end_run`` 之前取：close 之后 ``perf.path`` 会被释放。
+        perf_path = None if controller.perf.path is None else str(controller.perf.path)
+        controller.end_run(report.stop or report.status)
+        report.totals["perf"] = {
+            "path": perf_path,
+            "events": controller.perf.written,
+            "failures": controller.perf.failures,
+        }
         if save_artifacts:
             write_run_report(report, out_dir)
     return report
@@ -2476,7 +3416,12 @@ def audit_trajectory(
             (item.get("kind"), item.get("tile_id"))
             for item in (step.get("round") or {}).get("actions", [])
         }
-        candidates_match = not recorded_candidates or recorded_candidates == set(proven)
+        proven_set = set(proven)
+        # 阶段 1：完整策略证明的动作是旧策略（传播后就停）记录集合的超集。历史轨迹只记
+        # 了一部分已证明动作是合法的，因此要求「记录的动作全部在证明里」；超出证明集合
+        # （记录了未证明的格子）才算不一致。
+        candidates_match = not recorded_candidates or recorded_candidates <= proven_set
+        candidates_maximal = not recorded_candidates or recorded_candidates == proven_set
         unflag = recorded.get("kind") == ActionKind.UNFLAG.value
         disposition = step.get("disposition") or "sent"
         tile_id = recorded.get("tile_id")

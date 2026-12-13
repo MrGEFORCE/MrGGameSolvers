@@ -24,6 +24,8 @@ from __future__ import annotations
 
 import json
 import math
+import os
+import time
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
 from pathlib import Path
@@ -226,8 +228,73 @@ class DetectedTile:
         }
 
 
-def frame_background(image: np.ndarray) -> tuple[int, int, int]:
-    """画面主色，作为格子之间空隙的背景色。"""
+def frame_background(
+    image: np.ndarray,
+    candidate: tuple[int, int, int] | None = None,
+    *,
+    timings: dict | None = None,
+    probe: bool | None = None,
+) -> tuple[int, int, int]:
+    """画面主色，作为格子之间空隙的背景色。
+
+    ``candidate`` 是「上一帧的背景色」（阶段 2B-4 的等价快路）：先精确统计这个 RGB 在当前
+    帧的像素数，**严格过半**时它必然是众数（别的颜色最多剩不到一半），可以直接返回，
+    省掉整帧打包 + ``np.unique`` 的排序。不过半就继续。
+
+    ``probe`` 是阶段 3A-B 的精确候选统计：从上一帧背景色与抽样推荐的高频色里取少量候选，
+    在当前帧逐色**精确计数**。只有当第一名严格领先其他所有候选，且其频数严格大于所有
+    未统计像素数之和时，它才必然是全帧众数，此时直接返回；否则回落到整帧打包 +
+    ``np.unique``。候选只用于加速，绝不直接采信上帧值或采样众数。``None`` 表示读
+    ``TAMETSI_BG_PROBE``（未设置时取模块默认值）。
+
+    ``timings`` 给出时填入 ``background``（总耗时）与 ``background_fast``（1 表示严格过半
+    快路命中，0 表示未走或未命中）。走候选统计时另填 ``background_probe``（1 命中 / 0
+    回落）、``background_mode``（``majority`` / ``probe`` / ``probe-fallback`` / ``unique``）
+    以及互不重叠的 ``background_sample`` / ``background_pack`` / ``background_count`` 毫秒。
+    所有路径的返回值与原始 ``np.unique`` 完全一致，平票仍取打包值最小者。
+    """
+    started = time.perf_counter()
+    height, width = image.shape[:2]
+    total = int(height) * int(width)
+    if candidate is not None:
+        hits = _count_rgb(image, candidate)
+        if hits * 2 > total:
+            if timings is not None:
+                timings["background"] = round((time.perf_counter() - started) * 1000.0, 3)
+                timings["background_fast"] = 1
+                timings["background_mode"] = "majority"
+            return (int(candidate[0]), int(candidate[1]), int(candidate[2]))
+    if probe is None:
+        probe = background_probe_enabled()
+    if probe:
+        found, packed, parts = _probe_mode(image, candidate, total)
+        elapsed = round((time.perf_counter() - started) * 1000.0, 3)
+        if found is not None:
+            if timings is not None:
+                timings["background"] = elapsed
+                timings["background_fast"] = 0
+                timings["background_probe"] = 1
+                timings["background_mode"] = "probe"
+                timings["background_sample"] = parts["sample"]
+                timings["background_pack"] = parts["pack"]
+                timings["background_count"] = parts["count"]
+            return found
+        if packed is not None:
+            # 候选项没被证明：复用已经打好的包再跑原始统计，避免重复分配。
+            values, counts = np.unique(packed, return_counts=True)
+            value = int(values[int(np.argmax(counts))])
+            result = ((value >> 16) & 0xFF, (value >> 8) & 0xFF, value & 0xFF)
+            if timings is not None:
+                timings["background"] = round(
+                    (time.perf_counter() - started) * 1000.0, 3
+                )
+                timings["background_fast"] = 0
+                timings["background_probe"] = 0
+                timings["background_mode"] = "probe-fallback"
+                timings["background_sample"] = parts["sample"]
+                timings["background_pack"] = parts["pack"]
+                timings["background_count"] = parts["count"]
+            return result
     pixels = image.reshape(-1, 3)
     packed = (
         pixels[:, 0].astype(np.int32) << 16
@@ -236,7 +303,105 @@ def frame_background(image: np.ndarray) -> tuple[int, int, int]:
     )
     values, counts = np.unique(packed, return_counts=True)
     value = int(values[int(np.argmax(counts))])
-    return ((value >> 16) & 0xFF, (value >> 8) & 0xFF, value & 0xFF)
+    result = ((value >> 16) & 0xFF, (value >> 8) & 0xFF, value & 0xFF)
+    if timings is not None:
+        timings["background"] = round((time.perf_counter() - started) * 1000.0, 3)
+        timings["background_fast"] = 0
+        timings["background_mode"] = "unique"
+    return result
+
+
+#: 阶段 3A-B：候选统计的抽样步长与候选上限。先抽样推荐少量高频色，再在当前帧精确计数。
+PROBE_SAMPLE_STRIDE = 4
+PROBE_CANDIDATES = 7
+#: 候选统计默认值；先用离线基准测量净收益，未证明收益时保持关闭。
+DEFAULT_BACKGROUND_PROBE = False
+
+
+def background_probe_enabled() -> bool:
+    """``TAMETSI_BG_PROBE`` 未设置时取 :data:`DEFAULT_BACKGROUND_PROBE`。"""
+    value = os.environ.get("TAMETSI_BG_PROBE")
+    if value is None or not value.strip():
+        return DEFAULT_BACKGROUND_PROBE
+    return value.strip().lower() not in ("0", "false", "no", "off")
+
+
+def _pack_rgb(color: tuple[int, int, int]) -> int:
+    return (int(color[0]) << 16) | (int(color[1]) << 8) | int(color[2])
+
+
+def _pack_pixels(pixels: np.ndarray) -> np.ndarray:
+    pixels = pixels.reshape(-1, 3)
+    return (
+        pixels[:, 0].astype(np.int32) << 16
+        | pixels[:, 1].astype(np.int32) << 8
+        | pixels[:, 2].astype(np.int32)
+    )
+
+
+def _probe_mode(
+    image: np.ndarray,
+    candidate: tuple[int, int, int] | None,
+    total: int,
+) -> tuple[tuple[int, int, int] | None, np.ndarray | None, dict]:
+    """精确候选统计；证明候选第一名是众数时返回它，否则返回 ``(None, packed, 分段)``。
+
+    证明条件（缺一不可）：
+    - 第一名频数 **严格大于** 其他每个候选的频数（平票不采信）；
+    - 第一名频数 **严格大于** 所有未统计像素数之和（未统计=整帧减去各候选频数之和，
+      候选已去重，不存在重复计数）。
+    满足时任何其他颜色（候选内或候选外）都不可能是众数。
+    """
+    parts = {"sample": 0.0, "pack": 0.0, "count": 0.0}
+    sampled = time.perf_counter()
+    sample = image[::PROBE_SAMPLE_STRIDE, ::PROBE_SAMPLE_STRIDE]
+    sample_packed = _pack_pixels(sample) if sample.size else np.empty(0, dtype=np.int32)
+    if sample_packed.size:
+        values, counts = np.unique(sample_packed, return_counts=True)
+        order = np.argsort(-counts, kind="stable")[:PROBE_CANDIDATES]
+        frequent = [int(value) for value in values[order]]
+    else:
+        frequent = []
+    parts["sample"] = round((time.perf_counter() - sampled) * 1000.0, 3)
+
+    packed_at = time.perf_counter()
+    packed = _pack_pixels(image)
+    parts["pack"] = round((time.perf_counter() - packed_at) * 1000.0, 3)
+
+    counted = time.perf_counter()
+    candidates: list[int] = []
+    if candidate is not None:
+        candidates.append(_pack_rgb(candidate))
+    for value in frequent:
+        if value not in candidates:
+            candidates.append(value)
+    if not candidates:
+        parts["count"] = round((time.perf_counter() - counted) * 1000.0, 3)
+        return None, packed, parts
+    frequencies = [int(np.count_nonzero(packed == value)) for value in candidates]
+    parts["count"] = round((time.perf_counter() - counted) * 1000.0, 3)
+
+    leader_index = int(np.argmax(frequencies))
+    leader = frequencies[leader_index]
+    others = max(
+        (value for index, value in enumerate(frequencies) if index != leader_index),
+        default=0,
+    )
+    uninspected = int(total) - sum(frequencies)
+    if leader > others and leader > uninspected:
+        value = candidates[leader_index]
+        return ((value >> 16) & 0xFF, (value >> 8) & 0xFF, value & 0xFF), packed, parts
+    return None, packed, parts
+
+
+def _count_rgb(image: np.ndarray, color: tuple[int, int, int]) -> int:
+    """精确统计某个 RGB 在整帧里的像素数（三通道逐次比较，比整帧打包排序快一个量级）。"""
+    pixels = image.reshape(-1, 3)
+    red, green, blue = (int(color[0]), int(color[1]), int(color[2]))
+    mask = pixels[:, 0] == red
+    mask &= pixels[:, 1] == green
+    mask &= pixels[:, 2] == blue
+    return int(np.count_nonzero(mask))
 
 
 def _components(mask: np.ndarray, min_area: float) -> tuple[DetectedTile, ...]:
@@ -608,8 +773,20 @@ def recheck_centers(calibration: Calibration, puzzle: Puzzle, image: np.ndarray)
         if len(centers) < len(puzzle.tiles):
             continue
         current = validate_calibration(calibration, puzzle, image, detected=centers)
-        if current["ok"] and current.get("within_tolerance") == len(puzzle.tiles):
+        if not current["ok"]:
+            continue
+        if current.get("within_tolerance") == len(puzzle.tiles):
             return current
+        # 异形格的平坦内区会因描边和像素取整偏心。仅在本帧整盘填充完好、
+        # 平均误差很小且至少九成格心已通过时，允许少数格心多半像素误差。
+        if (threshold is None and not current["tiles_below_fill_count"]
+                and current["residual_mean_px"] <= 1.0
+                and current["within_tolerance"] >= 0.9 * len(puzzle.tiles)
+                and current["residual_max_px"] <= 2.5):
+            relaxed = validate_calibration(calibration, puzzle, image, detected=centers, tolerance_px=2.5)
+            if relaxed["within_tolerance"] == len(puzzle.tiles):
+                relaxed["within_2px"] = current["within_tolerance"]
+                return relaxed
     return None
 
 

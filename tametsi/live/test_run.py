@@ -9,6 +9,7 @@ import json
 import time
 import unittest
 from dataclasses import replace
+from pathlib import Path
 from unittest import mock
 
 import numpy as np
@@ -60,6 +61,7 @@ TEST_TIMING = TimingConfig(
     feedback_budget=0.0,
     victory_settle=0.0,
     victory_interval=0.0,
+    batch_size=1,
 )
 # 阶段 5：同一份证明快照里连续派发两个动作。
 BATCH_TIMING = TEST_TIMING.with_changes(batch_size=2)
@@ -126,7 +128,7 @@ def _recognition(
         else:
             tiles[tile.id] = TileReading(tile.id, TileState.UNOPENED)
     mines = frozenset(flags if confirmed is None else confirmed)
-    observation = Observation(opened, counts or {"total": 0}, mines)
+    observation = Observation(opened, {"total": 0} if counts is None else counts, mines)
     return Recognition(
         puzzle_id=puzzle.id,
         client_size=calibration.client_size,
@@ -157,12 +159,14 @@ def _snapshot(
     stats: dict | None = None,
     review: tuple[ReviewItem, ...] | None = None,
     excluded: tuple[ReviewItem, ...] | None = None,
+    frame: np.ndarray | None = None,
 ) -> LiveSnapshot:
     if review is None:
         review = (ReviewItem("frame", "board", "模拟待复核"),) if status != "ok" else ()
     if excluded is None:
         excluded = (ReviewItem("tile", "a", "模拟扣下读数"),) if status != "ok" else ()
-    frame = np.zeros((FRAME_SIZE[1], FRAME_SIZE[0], 3), dtype=np.uint8)
+    if frame is None:
+        frame = np.zeros((FRAME_SIZE[1], FRAME_SIZE[0], 3), dtype=np.uint8)
     recognition = _recognition(
         puzzle,
         calibration,
@@ -228,7 +232,10 @@ class ScriptedBackend:
             guard()
         self.clicks += 1
         if on_press is not None:
-            on_press(time.monotonic())
+            # 与生产路径同一时钟（``input.send_click`` 已改用 latency.now()）。
+            from .latency import now as press_now
+
+            on_press(press_now())
         return (int(plan.client_point[0]), int(plan.client_point[1]))
 
     def probe(self, plan) -> BatchProbe:
@@ -259,7 +266,7 @@ class ScriptedBackend:
         )
 
     def victory(self, frame):
-        return detect_victory(frame)
+        return run_module.background_victory(frame, _puzzle(), _calibration(_puzzle())) or detect_victory(frame)
 
     def await_victory(self, budget):
         snapshot = self.capture()
@@ -343,6 +350,18 @@ class ContinuousRunTests(unittest.TestCase):
     def setUp(self) -> None:
         self.puzzle = _puzzle()
         self.calibration = _calibration(self.puzzle)
+
+    def test_incremental_mismatch_cannot_be_hidden_by_hover_retry(self) -> None:
+        opening = _snapshot(self.puzzle, self.calibration)
+        verify = _snapshot(self.puzzle, self.calibration, status="needs-review")
+        verify.analysis.recognition.incremental.update(
+            mode="on", audit={"diff_tiles": 1, "diff_samples": ["7"]}
+        )
+        backend = ScriptedBackend([opening, verify, opening])
+        report = run_continuous(self.puzzle, backend, execute=True, save_artifacts=False)
+        self.assertEqual(backend.clicks, 0)
+        self.assertEqual(backend.capture_calls, 2)
+        self.assertEqual(report.stop, "incremental-audit")
 
     def test_missing_clue_area_before_click_produces_zero_clicks(self) -> None:
         opening = _snapshot(self.puzzle, self.calibration)
@@ -459,6 +478,26 @@ class ContinuousRunTests(unittest.TestCase):
         self.assertEqual(report.totals["actions"], 1)
         self.assertEqual(len(report.steps), 1)
 
+    def test_continuous_run_reports_its_perf_log_file(self) -> None:
+        """一局结束后 ``report.totals["perf"]`` 给出可直接交回的 JSONL 路径。"""
+        opening = _snapshot(self.puzzle, self.calibration)
+        verify = _snapshot(self.puzzle, self.calibration)
+        backend = TimeoutBackend([opening, verify])
+
+        report = run_continuous(self.puzzle, backend, execute=True, save_artifacts=False)
+
+        perf = report.totals["perf"]
+        self.assertTrue(perf["path"], "连续运行必须给出性能日志路径")
+        path = Path(perf["path"])
+        self.addCleanup(path.unlink)
+        self.assertTrue(path.is_file())
+        self.assertGreater(perf["events"], 0)
+        self.assertEqual(perf["failures"], 0)
+        lines = path.read_text(encoding="utf-8").splitlines()
+        self.assertIn('"event": "run"', lines[0])
+        self.assertIn('"event": "end"', lines[-1])
+        self.assertIn('"code": "timeout"', lines[-1])
+
     def test_victory_detection_needs_background_and_button(self) -> None:
         normal = np.zeros((768, 1024, 3), dtype=np.uint8)
         normal[:, :] = (20, 0, 35)
@@ -571,6 +610,41 @@ class BatchExecutionTests(unittest.TestCase):
                 self.assertIs(adapter.review_retry[0], bad)
                 self.assertIs(adapter.last_apply.after_snapshot, final)
                 self.assertEqual(adapter.last_apply.stop, None if final.trusted else "after-review")
+
+    def test_complete_board_with_missing_hud_wins_without_next_button(self) -> None:
+        opening = _snapshot(self.puzzle, self.calibration, counts={"total": 0, "line:0": 0})
+        final = _snapshot(self.puzzle, self.calibration, opened={"a": 0, "b": 0},
+                          counts={"line:0": 0}, frame=_victory_frame(button=False))
+        backend = ScriptedBackend([opening] * 4 + [final])
+        backend.clear_batch_hover = mock.Mock()
+        controller = StepController(self.puzzle, backend, execute=True, timings=BATCH_TIMING)
+        plan = controller.prepare(limit=None)
+        event = controller.execute_batch(plan["batch"]["batch_id"])
+        self.assertEqual(event["type"], "batch_confirm")
+        self.assertTrue(event["victory"]["confirmed"])
+        self.assertGreater(event["victory"]["samples"]["background_fraction"], 0.55)
+        self.assertEqual(event["observation_after"]["clue_counts"]["total"], 0)
+        self.assertEqual(backend.clicks, 2)
+        backend.clear_batch_hover.assert_not_called()
+
+    def test_buttonless_victory_occludes_part_of_final_batch(self) -> None:
+        prior = Observation({}, {"total": 0, "line:0": 0})
+        actions = tuple(Action(ActionKind.REVEAL, key) for key in ("a", "b"))
+        snap = _snapshot(self.puzzle, self.calibration, opened={"a": 0},
+                         counts={"line:0": 0}, frame=_victory_frame(button=False))
+        self.assertTrue(run_module.background_victory(snap.frame, self.puzzle, self.calibration))
+        final = run_module.victory_observation(snap, prior, actions)
+        self.assertEqual(final["open_clues"], {"a": 0, "b": 0})
+        self.assertIsNone(run_module.victory_observation(snap, prior, actions[:1]))
+
+    def test_bound_background_ignores_tiles_hud_and_arrow(self) -> None:
+        cal = Calibration(puzzle_id=self.puzzle.id, client_size=FRAME_SIZE,
+                          scale=48.0, offset=(32.0, 144.0), method="test")
+        for color, expected in ((WIN_BG, True), ((20, 0, 35), False), ((255, 255, 255), False)):
+            frame = np.full((768, 1024, 3), color, dtype=np.uint8)
+            frame[144:624, 32:992] = (20, 0, 35) if expected else WIN_BG
+            detection = run_module.background_victory(frame, self.puzzle, cal)
+            self.assertEqual(bool(detection), expected)
 
     def test_inconsistent_tail_moves_once_and_never_reclicks(self) -> None:
         counts = {"total": 2, "line:0": 2}
@@ -941,6 +1015,39 @@ class LiveBackendPressGuardTests(unittest.TestCase):
         self.assertEqual(caught.exception.code, "window-changed")
         self.assertIn("偏离计划目标", caught.exception.detail)
         self.assertEqual(backend.last_press_target["client_point"], [448.0, 300.0])
+
+
+class SnapshotFromFrameTests(unittest.TestCase):
+    """阶段 4A：候选试绑在冻结帧上识别，不抓新图、不写计数缓存。"""
+
+    def test_analyze_uses_the_frozen_frame_without_saving_caches(self) -> None:
+        backend = LiveBackend.__new__(LiveBackend)
+        backend.puzzle = mock.Mock()
+        backend.baseline = mock.Mock()
+        backend.calibration = mock.Mock()
+        backend.theme = None
+        backend.glyphs = None
+        backend.count_cache = mock.Mock()
+        backend.column_countdown = False
+        backend.frame_cache = None
+        backend.last_background = None
+        backend.geometry = ("old",)
+        backend.timings = mock.Mock(background_fast=True, background_probe=False)
+        recognition = mock.Mock(background=(7, 8, 9))
+        image = np.zeros((2, 2, 3), dtype=np.uint8)
+        # 经过真实 analyze，防止冻结帧参数与识别接口再次脱节。
+        with mock.patch("tametsi.live.report.recognize", autospec=True, return_value=recognition) as recognize:
+            snapshot = backend.snapshot_from_frame(
+                image, captured_at=5.0, geometry="frozen"
+            )
+        self.assertIs(snapshot.analysis.recognition, recognition)
+        self.assertEqual(snapshot.geometry, "frozen")
+        self.assertEqual(snapshot.captured_at, 5.0)
+        self.assertEqual(snapshot.source, "frozen")
+        self.assertEqual(backend.last_background, (7, 8, 9))
+        self.assertIs(recognize.call_args.args[1], image)
+        self.assertFalse(recognize.call_args.kwargs["save_cache"])
+        self.assertIsNone(recognize.call_args.kwargs["advance"])
 
 
 class CancelBackend(ScriptedBackend):

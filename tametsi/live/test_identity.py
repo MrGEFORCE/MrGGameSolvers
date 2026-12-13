@@ -41,6 +41,7 @@ TEST_TIMING = TimingConfig(
     feedback_budget=0.0,
     victory_settle=0.0,
     victory_interval=0.0,
+    batch_size=1,
 )
 
 

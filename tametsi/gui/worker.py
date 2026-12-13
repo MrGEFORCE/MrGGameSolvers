@@ -11,6 +11,8 @@ from typing import Callable
 
 from PySide6.QtCore import QObject, QRunnable, QThreadPool, Signal
 
+from ..live.window import close_region_grabber
+
 
 class _Signals(QObject):
     finished = Signal(object, object)
@@ -26,7 +28,11 @@ class _Job(QRunnable):
 
     def run(self) -> None:  # noqa: D401 - QRunnable 接口
         try:
-            value = self.fn()
+            try:
+                value = self.fn()
+            finally:
+                # 在 QRunnable 所属线程释放，批内的所有 probe 仍复用同一句柄。
+                close_region_grabber()
         except Exception as exc:  # noqa: BLE001 - 后台任务统一上报给界面
             detail = f"{type(exc).__name__}: {exc}"
             # 保留调用栈，便于在日志面板里定位真正的失败点。
