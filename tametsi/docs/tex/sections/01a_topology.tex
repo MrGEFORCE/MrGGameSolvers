@@ -1,0 +1,44 @@
+\subsection{Three representations of the same board}
+The loader separates polygon geometry from the relations that
+drive deduction. The community \emph{Tametsi Level Generator}
+documents the puzzle format and describes reasoning with lower
+and upper mine bounds on sets of cells~\cite{starman}. Here the
+input to a round consists of exact counts. It is useful to distinguish
+three structures, since each answers a different question.
+
+\emph{Tile graph.} For a reciprocal neighborhood relation we
+have an undirected graph $G=(V,E)$, with $\{i,j\}\in E$ exactly
+when $j\in N_i$. The parser reads the \texttt{EDGES} list of each
+\texttt{NODE}. An apparent contact between two rendered polygons
+does not add an edge. In particular, a hole requires no placeholder
+vertex, and no fixed number of neighbors is assumed.
+
+\texttt{BoardTopology} stores an ordered tuple of tile IDs and a
+read-only map from each ID to its neighbor tuple. IDs are strings
+and need not be consecutive. The constructor checks for missing
+vertices, repeated neighbors, self-loops and unknown endpoints.
+It preserves the supplied direction of each list. Reciprocity is a
+property to check on a layout, not a repair performed by the solver.
+With reciprocal lists, storage takes $|V|$ entries and $2|E|$
+neighbor references. Constructing the row for a newly opened tile
+visits just its neighbors.
+
+\emph{Scope hypergraph.} A second map, \texttt{clue\_scopes},
+associates keys such as \texttt{line:2}, \texttt{color:0} and
+\texttt{total} with tuples of member IDs. A line can cross gaps,
+and two distant tiles can belong to the same color. A single
+hyperedge of size $s$ records this membership with $s$ references.
+Replacing it by a clique would introduce $\binom{s}{2}$ pairs
+and would still require a way to identify the count for the group.
+Line and color memberships come from the layout's \texttt{IDS}
+lists. Changing the order of members leaves the sum unchanged.
+
+\emph{Variable--constraint incidence graph.} A separate
+\texttt{Observation} stores opened IDs with optional numbers,
+absolute counts keyed by scope, and a frozen set of confirmed
+mines. Substitution leaves a bipartite graph with one vertex per
+residual equation and one per covered unknown. An edge means
+that the equation contains the variable. The biadjacency matrix
+of this graph is precisely the matrix used for integer programming.
+One tile can occur in many rows. Equal residual scopes share
+a row, with their source identifiers retained for step explanations.

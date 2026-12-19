@@ -1,0 +1,22 @@
+\begin{tikzpicture}[x=0.69cm,y=0.55cm,font=\small]
+\definecolor{ink}{RGB}{31,55,77}
+\definecolor{diff}{RGB}{0,132,121}
+\node[align=center] at (4,5.15)
+{$a+b=1,\quad a+b+c=1$\\[2pt]$c+d=1,\quad e+f+g=1$};
+\foreach \i/\name in {1/a,2/b,3/c,4/d,5/e,6/f,7/g}{
+ \node at (\i,3.9) {$\name$};
+}
+\foreach \y/\name in {3/z,2/y^{(1)},1/y^{(2)}}{
+ \node[anchor=east] at (.25,\y) {$\name$};
+ \foreach \i in {1,...,7}
+   \draw[ink!55] (\i-.25,\y-.31) rectangle (\i+.25,\y+.31);
+}
+\foreach \i/\y in {1/3,4/3,5/3,2/2,4/2,6/2,1/1,4/1,7/1}
+ \fill[ink] (\i-.25,\y-.31) rectangle (\i+.25,\y+.31);
+\foreach \i/\y in {1/2,2/2,5/2,6/2,7/1}
+ \draw[diff,line width=1.1pt] (\i-.34,\y-.42) rectangle (\i+.34,\y+.42);
+\node at (9.2,3.9) {$D$ after solve};
+\node at (9.2,3) {$a,b,c,d,e,f,g$};
+\node at (9.2,2) {$c,d,g$};
+\node at (9.2,1) {$c,d$};
+\end{tikzpicture}

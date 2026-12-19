@@ -1,5 +1,7 @@
 # Tametsi 桌面界面
 
+[Tametsi 首页](../README.md) · [开发文档](../docs/README.md) · [English overview](../README.en.md)
+
 PySide6 界面把已有的求解链路可视化：棋盘用 `pos_det` 的真实多边形与线索位置绘制，格子状态
 来自当前已确认的 `Observation`，侧栏展示阶段 6 的传播链或精确求解证明，历史回放、实机单步与
 自动模式共用同一块棋盘与同一个 `StepController`。阶段 9 起实机流程是**先连接窗口看到画面，

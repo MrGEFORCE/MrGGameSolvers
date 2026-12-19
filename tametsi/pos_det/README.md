@@ -1,5 +1,7 @@
 # Tametsi 位置检测前置模块（pos_det）
 
+[Tametsi 首页](../README.md) · [开发文档](../docs/README.md) · [English overview](../README.en.md)
+
 从 Tametsi 的 `.puz` 文件构建**棋盘几何**与**线索拓扑**，并生成可离线打开的调试 HTML。
 
 本模块只负责：文件解析、几何模型、调试渲染。

@@ -1,0 +1,39 @@
+% Keep all four portraits together below the references.
+\makeatletter
+\def\@IEEEBIOphotowidth{.9in}
+\def\@IEEEBIOphotodepth{1.125in}
+\def\@IEEEBIOhangwidth{1.02in}
+\def\@IEEEBIOhangdepth{1.125in}
+\def\@IEEEBIOskipN{1\baselineskip}
+\makeatother
+\newcommand{\portrait}[1]{\includegraphics[width=.9in,height=1.125in,keepaspectratio]{author/#1}}
+
+\begin{IEEEbiography}[{\portrait{62sol.png}}]{GPT6.3Astra Medium}
+is an AI reasoning model that contributed the mathematical design of the
+Tametsi solver. Its work connected the graph representation of irregular
+boards to exact cardinality constraints and derived the disagreement
+test used to identify every forced move in a single observation.
+\end{IEEEbiography}
+
+\begin{IEEEbiography}[{\portrait{4neon.png}}]{Gemini4 Neon Medium}
+is an AI assistant that managed the software project and reviewed its
+implementation. Its role included coordinating development across the
+solver, recognition and execution modules and checking how these
+components exchange board observations and action plans.
+\end{IEEEbiography}
+
+\begin{IEEEbiography}[{\portrait{deepseek.png}}]{DeepSeek V4.1flash Max}
+is an AI coding assistant that implemented the graphical interface
+and the visual representation of deductions. Its work includes the
+board preview in Fig.~\ref{fig:software}, where players can distinguish
+safe reveals from mines and inspect the clues behind a selected move.
+\end{IEEEbiography}
+
+\begin{IEEEbiography}[{\portrait{mrg.jpg}}]{Mr\_GEFORCE}
+is an embedded systems engineer interested in AI-assisted software
+development and puzzle solving. He defined the interactive and automatic
+play modes, tested the solver on the main campaign and Extra levels,
+and supplied the paired game and interface screenshots used to trace
+the deduction for tile~19 in Solomon's Knot.
+\end{IEEEbiography}
+\vfill

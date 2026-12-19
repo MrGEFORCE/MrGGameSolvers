@@ -1,0 +1,84 @@
+\section{What can one observation prove?}
+\IEEEPARstart{S}{uppose} that two covered tiles share a clue of one.
+Either tile can contain the mine. A program that returns the first
+consistent placement has solved a feasibility problem, yet the player
+still cannot safely click either tile. Now suppose a second clue
+covers both tiles and a third tile, also with count one. The third
+tile must be safe, even though the first two remain interchangeable.
+
+This distinction determines the solver's output. At each round it
+asks which coordinates agree across \emph{every} placement compatible
+with the current observation. Those coordinates form the Boolean
+\emph{backbone}~\cite{backbone}. Revealing a safe tile may expose a new number and
+change the answer for the next round. Our unit of analysis is one
+call to \texttt{solve\_round} with a fixed observation~\cite{code}.
+
+\section{A board as a family of sets}
+\subsection{Geometry and information}
+Let $V$ be the finite set of tile identifiers. A tile $i$ has a
+neighborhood $N_i$ given by its stored adjacency list. A clue
+$j$ has a scope $S_j\subseteq V$. Each scope is a hyperedge, so
+the model permits variable degrees, holes, nonconvex regions and
+overlap. Every tile contributes at most one to a count, regardless
+of area or shared edge length. Coordinates serve the display and
+recognition layers. The solver uses only identifiers and memberships.
+
+Write $x_i=1$ for a mine and $x_i=0$ for a safe tile. The observation
+supplies opened tiles $O$, confirmed mines $M$ and the counts
+available in Table~\ref{tab:clues}. An opened question mark fixes
+$x_i=0$ but supplies no equation on $N_i$. A visible zero supplies
+the equation $\sum_{v\in N_i}x_v=0$. Confusing these cases can
+turn missing information into a false proof of safety.
+
+\begin{table}[!t]
+\caption{Four sources of the same equation
+$\sum_{i\in S_j}x_i=b_j$.}
+\label{tab:clues}
+\centering\small
+\begin{tabular}{@{}lll@{}}
+\toprule
+Source & Scope $S_j$ & Absolute count $b_j$\\
+\midrule
+Opened number $i$ & $N_i$ & Visible number\\
+Boundary clue & Listed line members & Line total\\
+Color counter & Members of one color & Group total\\
+Global counter & $V$ & Board total\\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\input{sections/01a_topology}
+\subsection{Countdowns and evidence}
+A countdown changes when the player places a flag, including an
+incorrect flag. Let $P$ be the set of visible flags and $h_j$ the
+remaining count displayed for $S_j$. Under this display convention
+the absolute right-hand side is
+\begin{equation}
+ b_j=h_j+|P\cap S_j|. \label{eq:count}
+\end{equation}
+The same conversion applies to a line only when it counts down.
+An absolute line count is used directly. The adapter can check
+the reconstructed value against a clean opening count.
+
+The distinction between $P$ and $M$ matters after resuming a game.
+If a color shows zero and three flags, but only two flags have been
+proved, one mine remains among the unresolved group members,
+including the unverified flag. When all three flags are proved,
+every other covered member is safe. This also explains the global
+zero-counter endgame. A flag affects the display immediately and
+enters $M$ only when justified.
+
+\subsection{The feasible family}
+Let $J$ index the accepted rows. The feasible family is
+\begin{equation}
+\begin{split}
+\Sol=\{x\in\BB^V:\ &x_O=0,\quad x_M=1,\\
+ &\textstyle\sum_{i\in S_j} x_i=b_j\quad(j\in J)\}.
+\end{split}\label{eq:family}
+\end{equation}
+For $i\in U=V\setminus(O\cup M)$ define $D_i=\{x_i:x\in\Sol\}$.
+On a consistent board $D_i=\{0\}$ permits a reveal, $D_i=\{1\}$
+permits a flag, and $D_i=\BB$ permits neither. An empty $\Sol$
+signals inconsistent evidence. The solver checks feasibility before
+issuing actions, since universal statements over an empty family
+would otherwise justify both actions at once.

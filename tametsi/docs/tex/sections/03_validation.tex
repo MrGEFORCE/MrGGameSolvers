@@ -1,0 +1,151 @@
+\section{Cost and limits}
+\begin{proposition}
+For $k>0$ the complete strategy makes at most $k+1$ integer
+solver calls in one successful round. For $k=0$ it makes none.
+\end{proposition}
+\begin{proof}
+The baseline costs one call. Each successful alternative removes
+at least one coordinate. If the last test is infeasible, at least
+one coordinate survives, so at most $k-1$ alternatives succeeded
+before it. Otherwise at most $k$ alternatives empty $D$ and
+there is no final test.
+\end{proof}
+
+The bound counts calls, not search nodes. Let $s$ be the initial
+number of nonzero incidences and $m$ the row count. Scanning
+and rebuilding the residual sets costs $O((|U|+1)(m+s))$
+expected work with hash sets, excluding explanation recording.
+The residual matrix has at most $s$ nonzeros. The disagreement
+vector needs $O(k)$ space. Integer search can still take exponential
+time. Maximizing disagreement improves the number of coordinates
+discarded on the current iteration. Any feasible alternative suffices
+for correctness.
+
+\subsection{Why a linear relaxation can miss forced moves}
+Consider $a+b=a+c=b+c=1$ over binary tiles.
+The relaxed point $a=b=c=1/2$ is feasible. The integer model
+rejects the system because adding the equations gives
+$2(a+b+c)=3$. More subtly, add a fourth variable $t$ to each
+left-hand side. The binary system now forces $t=1$, while the
+relaxation still permits $t=0$. Even satisfiable boards can thus
+lose deductions under continuous relaxation.
+
+\subsection{Complexity for arbitrary scopes}
+For clarity, consider arbitrary exact-count rows, with no geometric
+restriction on their realization. Consistency is in NP because a
+layout can be checked by summing its rows. For hardness, take a
+3-CNF formula and create two binary variables $u,\bar u$ per
+Boolean variable, constrained by $u+\bar u=1$. For each clause
+with literal variables $\ell_1,\ell_2,\ell_3$ on distinct variables
+introduce fresh binary slacks $s_1,s_2$ and impose
+\begin{equation}
+ \ell_1+\ell_2+\ell_3+s_1+s_2=3.
+\end{equation}
+A clause with at least one true literal can fill the deficit with
+the slacks. An all-false clause cannot. This polynomial reduction
+from 3-SAT proves NP-completeness for the generalized family.
+
+Even on consistent systems, testing a particular tile for forced
+safety is coNP-hard. Introduce $t+\bar t=1$ and replace each
+clause row by
+\begin{equation}
+ \ell_1+\ell_2+\ell_3+\bar t+s_1+s_2+s_3=4
+\end{equation}
+with three private slacks. Setting $t=0$ always permits a completion.
+Setting $t=1$ permits a completion precisely when the formula
+is satisfiable. Thus $t$ is forced safe exactly for unsatisfiable
+formulas, and $\bar t$ is then forced mined. A counterexample to
+either universal claim is a single layout. The result concerns
+general scopes and makes no hardness claim about a fixed catalog
+of shipped puzzles.
+
+\section{From one proof to a sequence of moves}
+A batch contains all proved reveals followed by all proved flags,
+in board order within each group. If the observed counts and
+known cells are correct, the true layout belongs to $\Sol$.
+Revealing a safe tile adds information and restricts the family to
+a nonempty subset. Every earlier singleton domain remains a
+singleton. This monotonicity justifies issuing several moves
+without solving again between clicks. Resetting, changing levels
+or misreading a digit breaks the premise.
+
+The implementation stores $A$ in compressed sparse column form
+and calls SciPy's \texttt{milp} with HiGHS~\cite{scipy}. It shares a deadline
+(default 15 seconds) across calls. Returned coordinates must lie
+within $10^{-6}$ of integers. The rounded vector must be binary
+and satisfy the equalities and any disagreement cut. Infeasibility
+is trusted to the backend. A timeout or solver error returns no
+actions. A feasible position with unresolved tiles and no forced
+move is \texttt{stalled}. A fully assigned, consistent observation
+is \texttt{complete}. These statuses describe the mathematical
+observation, independently of the game's victory animation.
+
+\begin{table}[!t]
+\caption{Offline replay. Each pair is legacy / complete.
+$P$ and $E$ count actions attributed to propagation and integer
+inference. Calls include baseline feasibility checks.}
+\label{tab:replay}
+\centering\small
+\begin{tabular}{@{}lrrrr@{}}
+\toprule
+Level & Rounds & $P$ & $E$ & Calls\\
+\midrule
+Jellyfish    &16/12 &50/59 &66/57 &78/162\\
+Girih II     &12/6  &22/21 &40/41 &43/36\\
+Windmill II  &14/8  &55/51 &61/65 &33/41\\
+Weave        &32/16 &131/112 &127/146 &114/124\\
+\midrule
+Total        &74/42 &258/243 &294/309 &268/363\\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\subsection{A paired offline check}
+Table~\ref{tab:replay} compares two policies from the same
+opening on each level. Both propagate and check residual feasibility.
+The legacy policy postpones backbone extraction whenever
+propagation has already found a move. The complete policy
+continues on the same observation. The offline adapter reveals
+only requested safe tiles, supplies the public counts and checks
+every action against the stored layout. The deduction routine
+receives only topology and observations.
+
+Both policies complete all four levels with 552 actions each.
+The complete policy saves 32 observations at the cost of 95
+additional integer calls. Jellyfish alone accounts for 84 extra
+calls. Its complete run even attributes fewer actions to integer
+inference because different batches expose different clues before
+the next propagation pass. These counts do not measure wall time,
+screen recognition or input latency.
+
+\subsection{Where a round ends}
+Return to Fig.~\ref{fig:backbone}. Suppose revealing $c$ exposes
+a number whose residual equation is $a+e=0$. The new row forces
+$a=e=0$. Substitution gives $b=1$ and $f+g=1$. The six layouts
+have become two, and the next batch contains two reveals and one
+flag. Even an exhaustive search of the original six layouts could
+not have justified those three actions before the reveal.
+
+Conversely, if $c$ exposes a question mark, the fact $c=0$
+was already implied. Recording it as opened changes which actions
+remain to be executed but leaves the family of layouts unchanged.
+This distinction explains why a round can be complete as a
+deduction and still leave an unfinished board.
+
+For a single step, the implementation can record the original
+clue identifiers, substitutions, residual scopes and fixed
+coordinates. The residual rows describe the model used for the
+joint proof. Some rows may be redundant, so highlighting them
+does not assert that each one is individually necessary.
+
+\section{Conclusion}
+The useful object is the set of coordinates shared by every
+feasible layout. Propagation reduces its computation to a smaller
+binary system, and each alternative supplies several concrete
+certificates of ambiguity. A new observation is needed only to
+learn facts that the current family leaves unresolved.
+
+\smallskip
+\noindent\textit{Reproduction.} Run \texttt{verify.py} as described
+in the accompanying README. The example enumerates all $2^{10}$
+assignments independently. The paired replay used SciPy 1.13.1.

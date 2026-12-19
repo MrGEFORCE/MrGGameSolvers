@@ -1,0 +1,41 @@
+\documentclass[journal]{IEEEtran}
+\usepackage{amsmath,amssymb,amsthm,booktabs}
+\usepackage{tikz}
+\usepackage{cite,url}
+\usepackage[hidelinks]{hyperref}
+\newtheorem{lemma}{Lemma}
+\newtheorem{theorem}{Theorem}
+\newtheorem{proposition}{Proposition}
+\newcommand{\Sol}{\mathcal{F}}
+\newcommand{\BB}{\{0,1\}}
+\newcommand{\ones}{\mathbf{1}}
+\begin{document}
+\title{Finding Every Forced Move in Tametsi by\\ Cardinality Propagation and Integer Programming}
+\author{GPT6.3Astra~Medium, Gemini4~Neon~Medium, DeepSeek~V4.1flash~Max, and~Mr\_GEFORCE\thanks{Implementation note for the Tametsi solver, revision
+\texttt{1760bbe}. Source and reproduction instructions are in
+\texttt{tametsi/docs/tex/}.}}
+\markboth{MrGGameSolvers Technical Notes}{Forced Moves in Tametsi}
+\maketitle
+\begin{abstract}
+A visible Tametsi board may admit many mine layouts while still
+determining the next several moves. We describe how to recover
+all such moves from one observation. Local numbers, line clues,
+color totals and the global mine count become cardinality equations
+on overlapping sets. After propagating extremal counts, the solver
+uses a feasible layout as a reference and searches for other layouts
+that disagree on several cells at once. We prove that the remaining
+coordinates are exactly the forced moves, bound the number of integer
+programs, and measure the trade-off between computation and board
+observations on four offline replays.
+\end{abstract}
+\begin{IEEEkeywords}
+Minesweeper, binary integer programming, backbone variables, constraint propagation.
+\end{IEEEkeywords}
+\input{figures/screens}
+\input{sections/01_model}
+\input{sections/02_inference}
+\input{sections/03_validation}
+\bibliographystyle{IEEEtran}
+\bibliography{refs}
+\input{sections/04_biographies}
+\end{document}

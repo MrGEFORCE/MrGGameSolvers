@@ -1,5 +1,7 @@
 # Tametsi 无猜求解与回放
 
+[Tametsi 首页](../README.md) · [开发文档](../docs/README.md) · [English overview](../README.en.md)
+
 在仓库根目录运行。使用 Python 3.10+ 和 SciPy 的 HiGHS 整数求解器。
 
 ```powershell

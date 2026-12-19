@@ -4,7 +4,7 @@
 
 A Windows assistant for the solitaire minigame in SHENZHEN I/O. It recognizes the board, searches for a winning route with a layered C++ A* engine, then runs a separate phase to prove the minimum number of manual moves. The assistant can replay and verify the route in the game. You can also check solvability without clicking, run offline benchmarks, or browse past results in the local dashboard.
 
-The [Lean 4.36.0 model](lean/ShenzhenRules.lean) checks key lower bounds and pruning rules across 21 game modules with no `sorry`, `admit`, or custom axioms. See the [solver notes](docs/solver.md), [benchmarking protocol](docs/benchmarking.md), [experiment history](docs/experiments.md), [archive index](archives/README.md), and [paper (PDF)](docs/tex/main.pdf). Many of the supporting docs are in Chinese.
+The [Lean 4.36.0 model](lean/ShenzhenRules.lean) checks key lower bounds and pruning rules across 25 game modules with no `sorry`, `admit`, or custom axioms. See the [solver notes](docs/solver.md), [benchmarking protocol](docs/benchmarking.md), [experiment history](docs/experiments.md), [archive index](archives/README.md), and [paper (PDF)](docs/tex/main.pdf). Many of the supporting docs are in Chinese.
 
 ## Requirements and build
 
@@ -23,13 +23,15 @@ python -m unittest discover
 
 If PowerShell blocks activation, invoke `.\.venv\Scripts\python.exe` directly. The dashboard and offline Python tools use the standard library; native solving requires the corresponding DLL or EXE. The full test suite needs the recognition dependencies and a built DLL.
 
+The default build uses the CPU. For optional GPU acceleration, see the [hybrid engine design](docs/hybrid_solver_design.md) and [tuning guide](docs/hybrid_solver_v2_tuning.md) in Chinese. When the CUDA companion library and a compatible GPU are available, the GUI selects hybrid mode with the high-performance preset. A memory-saving preset is also available.
+
 ## Run the tools
 
 Run these commands from the same directory. Output paths are examples.
 
 | Tool | Command and behavior |
 | --- | --- |
-| Desktop GUI | `python gui.py`. The default DLL is `cppSolver/build/shenzhen_solver.dll`; override it with `--dll PATH`. Open the solitaire screen, then use Start or F9. The default is endless play; a fixed number of deals is also supported. The solvability-only option stops before the first game action. |
+| Desktop GUI | `python gui.py`. The default DLL is `cppSolver/build/shenzhen_solver.dll`; override it with `--dll PATH`. Keep the solitaire screen in the foreground and use Start or F9. The default is endless play; a fixed number of deals is also supported. The solvability-only option stops before the first game action. |
 | Native text solver | `.\cppSolver\build\cppSolver.exe cppSolver\input.txt .local-data\solver-output.txt`. Takes a board in text format. The first output line is `FOUND <moves>` or `NO_SOLUTION`; for a solution, each remaining line describes one move. This entry point calls the C ABI with a zero timeout value. |
 | Recognition and replay CLI | `python autoplay.py --solver cppSolver/build/cppSolver.exe`. Reads the foreground board and prints the board and route. Add `--play` to interact with the game, and use `--limit 100` to cap the number of verified actions. Use the GUI to play consecutive deals. |
 | Live dashboard | Double-click `open_dashboard.pyw` or run `python open_dashboard.pyw`. It starts or reuses the service at `http://127.0.0.1:8766/` and opens a browser. With the service running, you can also open `dashboard/report.html`. Opening or refreshing the page rereads SQLite. |

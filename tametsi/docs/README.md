@@ -1,6 +1,10 @@
 # Tametsi 开发文档
 
-[使用说明](../README.md) · [GUI 与 F9 连续推进](../gui/README.md) · [实机识别与诊断](../live/README.md)
+[使用说明](../README.md) · [English overview](../README.en.md) · [GUI 与 F9 连续推进](../gui/README.md) · [实机识别与诊断](../live/README.md)
+
+## 求解器数学原理
+
+[英文双栏论文](tex/main.pdf) · [中文导读、源码与复现步骤](tex/README.md)
 
 ## 路线图
 

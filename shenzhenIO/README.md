@@ -1,10 +1,10 @@
 # 深圳纸牌助手
 
-**简体中文** · [English](README.en.md)
+**简体中文** · [English](README.en.md) · [全部项目](../README.md)
 
-Windows 上的 SHENZHEN I/O 纸牌助手。它从游戏窗口识别牌面，用纯 POD + 分层同步 A* 与可选单局 **CPU/CUDA 混合求解器**（支持高性能版与 PEA* 省内存版）求解并严格证明全局最优，再按需在游戏里执行并验证路线；核心下界、静态 +1 兜底、原生 0-Buffer 死局循环与支配剪枝均已完成 **Lean 4.36.0 全栈机检形式化证明**（25 模块、0 `sorry`/0 自定义公理），并附广义游戏 NP-hard 严格证明与 10 万/1 万局随机性/可解率普查。也可以只判断有解、离线回测、寻找最短路线，或在本地看板查看历史数据。
+Windows 上的 SHENZHEN I/O 纸牌助手。它从游戏窗口识别牌面，用纯 POD + 分层同步 A* 与可选单局 **CPU/CUDA 混合求解器**（支持高性能版与 PEA* 省内存版）求解并严格证明全局最优，再按需在游戏里执行并验证路线；核心下界、静态 +1 兜底、原生 0-Buffer 死局循环与支配剪枝均已完成 **Lean 4.36.0 形式化验证**（25 模块、0 `sorry`/0 自定义公理），并附广义游戏 NP-hard 严格证明与 10 万/1 万局随机性/可解率普查。也可以只判断有解、离线回测、寻找最短路线，或在本地看板查看历史数据。
 
-新会话从 [AGENTS.md](AGENTS.md) 开始。算法与数据口径见 [求解器说明](docs/solver.md)，性能回测默认要求见 [性能回测规范](docs/benchmarking.md)，数学调研、形式化进度与后续规划见 [数学结构调研](docs/math_research.md)、[Lean 攻关任务书](docs/lean_tasks.md)、[后续路线图](docs/roadmap.md) 与 [IEEE Letters 论文](docs/tex/main.pdf)，选型依据见 [实验沿革](docs/experiments.md) 和 [原始归档索引](archives/README.md)。
+开发指南见 [AGENTS.md](AGENTS.md)。算法与数据口径见 [求解器说明](docs/solver.md)，性能回测默认要求见 [性能回测规范](docs/benchmarking.md)，数学调研、形式化进度与后续规划见 [数学结构调研](docs/math_research.md)、[Lean 攻关任务书](docs/lean_tasks.md)、[后续路线图](docs/roadmap.md) 与 [IEEE Letters 论文](docs/tex/main.pdf)，选型依据见 [实验沿革](docs/experiments.md) 和 [原始归档索引](archives/README.md)。
 
 ## 环境与构建
 
@@ -69,6 +69,10 @@ python -m cppSolver.benchmarks.backtest_history space --replay .local-data/backt
 
 将已有的生产 DLL 回测结果入库可用 `python -m cppSolver.benchmarks.route_research seed-replay .local-data/backtest-output/replay.jsonl`，脚本会读取同目录 `run.json` 里的 DLL 版本。复跑早期固定种子的路线对照可用 `python -m cppSolver.benchmarks.bench_short_paths --output .local-data/short-paths.jsonl`，它沿用该实验的参数。
 
+## 形式化验证与复杂度
+
+在 `lean/` 运行 `lake build` 可检查规则模型的证明。证明覆盖规则、下界和剪枝性质，原生求解器另做回测。广义游戏的可解性和最短路线问题均为 NP 难问题，步数预算使用一元编码时的判定问题为 NP 完全问题。详见[复杂度证明](docs/generalized_complexity.md)。
+
 ## 目录与数据
 
 | 路径 | 职责 |
@@ -79,7 +83,7 @@ python -m cppSolver.benchmarks.backtest_history space --replay .local-data/backt
 | [`storage/`](storage/) | `timing_history.py` 管实际游玩统计，`route_history.py` 管开局语料和版本化路线，`run_log.py` 留运行事件和失败证据。 |
 | [`dashboard/`](dashboard/) | 本地只读 HTTP 看板和模板。运行中切换到新版 Python 代码时，重启看板服务再刷新。 |
 | [`tests/`](tests/) | 自动回放、完成区定位、统计与路线存储、CUDA 混合降级与 GUI/看板回归测试（41 项单测）。 |
-| [`lean/`](lean/ShenzhenRules.lean) | Lean 4.36.0 形式化验证工程（25 模块，0 `sorry`/0 `admit`/0 自定义公理），全栈认证规则汇合性、对称消除、精确环打包（含纯字牌环与静态 +1 兜底）一致性下界、0-Buffer 原生循环死局证书、B1 强版最优性与图搜索安全偏序规约。 |
+| [`lean/`](lean/ShenzhenRules.lean) | Lean 4.36.0 形式化验证工程（25 模块，0 `sorry`/0 `admit`/0 自定义公理），验证规则汇合性、对称消除、精确环打包（含纯字牌环与静态 +1 兜底）一致性下界、0-Buffer 原生循环死局证书、B1 强版最优性与图搜索安全偏序规约。 |
 | [`docs/`](docs/solver.md) | 算法与数据口径、[性能回测规范](docs/benchmarking.md)、[广义复杂度证明](docs/generalized_complexity.md)、[混合 CUDA 架构设计](docs/hybrid_solver_design.md)、[v2 调优方案](docs/hybrid_solver_v2_tuning.md)、`cuda_plan.md`、`math_research.md`、`lean_tasks.md`、`roadmap.md`、参考文献 [`docs/ref/`](docs/ref/) 与 IEEE Transactions Letters 论文 [`docs/tex/main.pdf`](docs/tex/main.pdf)。 |
 | `.local-data/` | 本地历史库 `stats.sqlite3`、`logs/` 留证、`experiments/` 原始结果、`archives/` 旧记录和回滚包。整个目录由 Git 忽略。 |
 | [`archives/`](archives/README.md) | 可分享的实验报告、必要的对照脚本和测试图索引。 |

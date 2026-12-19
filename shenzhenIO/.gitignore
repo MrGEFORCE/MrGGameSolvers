@@ -13,6 +13,8 @@ __pycache__/
 /archives/experiments/*/*
 !/archives/experiments/*/README.md
 !/archives/experiments/*/*.py
+!/archives/experiments/20261210-225000-deal-randomness-and-census/fig1_randomness_audit.png
+!/archives/experiments/20261210-225000-deal-randomness-and-census/fig2_optimal_step_census.png
 !/archives/experiments/20260413-231632-cv-prototype/input.txt
 !/archives/test-images/
 /archives/test-images/*

@@ -2,31 +2,24 @@
 
 **简体中文** · [English](README.en.md)
 
-> 有的游戏靠搜索，有的靠建模，有的答案直接写在内存里。
+这里收录四个独立的游戏求解器。下表链接到各项目的安装与使用说明，点击[快速启动](#想自己跑一下)可以直接查看运行命令。
 
-如果一局游戏有唯一解，那它就不该只靠手速。这个仓库把不同游戏的求解器放在一起：从屏幕识别到建立模型，再到搜索、回放和验证，尽量把“怎么把游戏玩明白”的过程完整留下来。
-
-## Projects / 项目入口
-
-- **[SHENZHEN I/O Solitaire Solver / 深圳 I/O 纸牌求解器](shenzhenIO/README.md)**: Windows game-window recognition, automatic replay, and a C++/CUDA hybrid A* solver with an exact shortest-solution proof phase. The [Lean 4 model](shenzhenIO/lean/ShenzhenRules.lean) certifies key pruning rules, dead-end barriers, and lower bounds.
-- **[Hexologic Solver / 六边形逻辑谜题求解器](hexologicSolver/README.md)**: screenshot recognition and integer programming for Hexologic puzzles.
-- **[Minesweeper Solver / 扫雷求解器](superMinesweeper/README.md)**: screenshot-based deduction, probability analysis, and automatic play on Windows.
-- **[Tametsi Solver / 异形扫雷求解器](tametsi/README.md)** — 从可见线索推导当前所有确定动作，支持单步预览以及主线和 Extra 连续推进。
-
-## 不同游戏，不同解法
+## 项目入口
 
 | 游戏 | 做的事 | 广义复杂度 | 技术栈 |
 | --- | --- | --- | --- |
-| **[SHENZHEN I/O](shenzhenIO/README.md)** | 从游戏窗口识别纸牌牌面，用纯 POD 分层同步 A* + 可选单局 CUDA 混合引擎求解并证明全局最优，再回放验证；附带 GUI、本地看板、**Lean 4 全栈形式化证明**、10 万局随机性/可解率普查与 [IEEE Letters 论文](shenzhenIO/docs/tex/main.pdf)。 | 最优求解 `OPT` / `Promise-OPT` **NP-hard**；一元 `PLANLEN` **NP-complete**；`PLANEX` **NP-hard**（$\in \text{PSPACE}$） | Python · C++ · CUDA · CMake · Lean 4 |
-| **[Hexologic](hexologicSolver/README.md)** | 从截图识别六边形谜题，翻译成整数线性约束，交给 HIGHS 求解并渲染答案。 | 可行性 **NP-complete** / 求解 **NP-hard**（三方向离散层析 + ILP） | Python · OpenCV · cvxpy |
-| **[扫雷](superMinesweeper/README.md)** | 两条自动路线：CV 版像人一样看图，内存版直接读进程；另有反汇编补丁把棋盘从 30×24 扩到 62×62。 | 一致性 **NP-complete**，推安全格 **co-NP-complete**，精确算概率 **#P-complete**（内存版 $O(1)$ 掀桌子） | Python · Win32 · 反汇编 |
-| **[Tametsi](tametsi/README.md)** | 读取关卡几何，识别棋盘和计数，用约束传播与 0–1 整数规划找出必然安全格和必然雷格，再批量操作并复核。 | 任意覆盖集合模型下，一致性 **NP-complete**，指定格必然安全或必然为雷的判定各为 **co-NP-complete** | Python · SciPy / HiGHS · PySide6 · Win32 |
+| **[SHENZHEN I/O](shenzhenIO/README.md)** | 识别深圳纸牌，用分层 A* 搜索通关路线，验证最少操作步数并自动回放。支持可选的 CUDA 加速。 | 最优求解 `OPT` / `Promise-OPT` **NP 难**；一元 `PLANLEN` **NP 完全**；`PLANEX` **NP 难**（$\in \text{PSPACE}$） | Python · C++ · CUDA · CMake · Lean 4 |
+| **[Hexologic](hexologicSolver/README.md)** | 从截图识别六边形谜题，翻译成整数线性约束，交给 HiGHS 求解并渲染答案。 | 可行性 **NP 完全** / 求解 **NP 难**（三方向离散层析 + ILP） | Python · OpenCV · CVXPY |
+| **[扫雷](superMinesweeper/README.md)** | 截图版根据可见数字推理并估算概率，内存版直接读取雷位。另附 62×62 棋盘补丁。 | 一致性 **NP 完全**，推安全格 **co-NP 完全**，精确算概率 **#P 完全** | Python · Win32 · 反汇编 |
+| **[Tametsi](tametsi/README.md)** | 读取关卡几何，识别棋盘和计数，用约束传播与 0–1 整数规划找出必然安全格和必然雷格，再批量操作并复核。 | 任意覆盖集合模型下，一致性 **NP 完全**，指定格必然安全或必然为雷的判定各为 **co-NP 完全** | Python · SciPy / HiGHS · PySide6 · Win32 |
 
-> **别被“全员 NP-hard”吓到**：计算复杂度说的是任意大输入规模 $n \to \infty$ 下的最坏对抗实例，而不是现实里的固定规模牌局。在真实游戏里，盘面规模有限、约束高度稀疏，只要选对建模与算法——强下界 + 保最优剪枝 + CPU/CUDA 混合求解（SHENZHEN I/O 中位 **25.7 ms** 证出全局最优，千万级难局 GPU 加速 **5.8×**）、直接交给现代 MILP 求解器（Hexologic 瞬时出解）、按局部边界解耦推理（扫雷 CV，或者内存版直接读雷位）——所谓的指数壁垒在现实规模下完全可以被打穿。证明 NP-hard 不是宣判“解不了”，而是帮我们早点放弃幻想“纯贪心一步到位”，直接走上**建模 + 下界 + 剪枝 + 工程压榨**的正道。
+广义复杂度描述输入规模可变时的最坏情况。实际关卡的耗时还取决于棋盘结构、可用线索和剪枝效果。下图涵盖深圳纸牌、Hexologic 和扫雷，Tametsi 的模型见后文。
 
 <img src="docs/images/complexity_landscape.png" width="760" alt="原有三个子项目的计算复杂度版图（PSPACE 至 L）">
 
-### Tametsi 一轮能推到哪里？
+## Tametsi 一轮能推到哪里？
+
+[中文导读与复现步骤](tametsi/docs/tex/README.md) · [英文论文](tametsi/docs/tex/main.pdf) · [求解器接口](tametsi/solver/README.md)
 
 把未知格写作 $x_i \in \{0,1\}$，1 表示雷。邻域数字、黄色线索、颜色组和总雷数都可以写成 $\sum_{i \in S} x_i = b$。同一盘面可能有多种合法雷图。只要某格在所有合法雷图中取值相同，就可以确定下一步怎么操作。
 
@@ -45,12 +38,12 @@
 
 </details>
 
-几个小细节：
+## 深圳纸牌的证明与实验
 
-- **深圳 IO 求解器已完成 Lean 4 全栈形式化证明、10 万局统计普查与 CPU/CUDA 单局混合加速**：25 个 Lean 4.36.0 模块零 `sorry`/零自定义公理机检认证了自动归约汇合性、4 条对称剪枝、精确列不交死锁环打包（含纯字牌环与静态 +1 兜底）一致性下界、0-Buffer 原生循环死局判据、B1 强版最优性与图搜索安全偏序规约，并完成三套广义 NP-hard 规约证明（[Lean 源码](shenzhenIO/lean/ShenzhenRules.lean) · [复杂度证明](shenzhenIO/docs/generalized_complexity.md) · [IEEE Letters 论文](shenzhenIO/docs/tex/main.pdf)）。统计方向在 5,601 局无偏实玩开局验证与纯均匀发牌一致（$p = 0.371$）后，完成 **100,000 局精确可解率（98.779%）** 与 **10,000 局 100% 精确最优步数普查**（均值 21.80 步，[归档报告](shenzhenIO/archives/experiments/20261210-225000-deal-randomness-and-census/README.md)）。工程方向新增可选伴随库 **CPU/CUDA 单局混合求解器**与双内存预设（高性能 / PEA\* 省内存）：快局（`<100k` 展开）零损耗留 CPU L3，难局动态交接 GPU，在 1,434 局历史库上再提速 **2.13×**（60 s 档 `67.65 s`，20 s 生产档 **100.0% 证最优**），Top-30 千万级难局提速 **5.87×**（[调优报告](shenzhenIO/archives/experiments/20261212-020552-hybrid-cuda-v2-tuning/README.md) · [分档配对](shenzhenIO/archives/experiments/20261212-104350-single-cuda-stratified/README.md)），活跃库 5,600+ 局生产预算内证最优率达 **99.98%**。
-- 深圳 IO 的求解器在首解 10 ms 后才考虑开多线程，GUI 给每局 20 秒总预算（其中阶段 2 最优证明硬上限 2 秒）。
-- 扫雷内存版在第一次点击前就拿到了全部雷位，所以它从不踩雷。
-- 62×62 补丁棋盘在压力测试里，一次点击翻开了 3834 个非雷格。
+- **形式化验证**　[Lean 4 工程](shenzhenIO/lean/ShenzhenRules.lean)的 25 个游戏模块覆盖自动归约的汇合性、对称剪枝、死锁环下界和偏序规约等性质。证明范围限于数学模型，原生求解器另做回测。详见[复杂度证明](shenzhenIO/docs/generalized_complexity.md)和[论文](shenzhenIO/docs/tex/main.pdf)。
+- **历史回测**　[1,434 局配对实验](shenzhenIO/archives/experiments/20261209-205500-final-math-perf/README.md)中，1,385 局证得最短路线，49 局判定无解。求解耗时中位数为 30.83 毫秒，其中 1,379 局在两秒内证得最优。
+- **随机发牌**　[统计报告](shenzhenIO/archives/experiments/20261210-225000-deal-randomness-and-census/README.md)记录了 5,601 局实玩开局的随机性检验。10 万局均匀随机发牌中有 98.779% 可解，另对 1 万局求最短路线，可解局平均需要 21.80 步。
+- **混合加速**　CPU 与 CUDA 混合引擎提供高性能和省内存两种预设。[调优实验](shenzhenIO/archives/experiments/20261212-020552-hybrid-cuda-v2-tuning/README.md)在 60 秒预算下测得 1,434 局历史样本加速 2.13 倍，最难的 30 局加速 5.87 倍。另见[按难度分档的对照实验](shenzhenIO/archives/experiments/20261212-104350-single-cuda-stratified/README.md)。
 
 ## 先看效果
 
@@ -67,20 +60,22 @@
 
 <img src="docs/images/minesweeper.png" width="420" alt="62×62 扫雷棋盘">
 
+### Tametsi
+
+<img src="tametsi/docs/tex/figures/software.png" width="760" alt="Tametsi 第 100 关的安全格、雷格和推理依据">
+
 ## 实现进度
 
 | 项目 | 识别 / 输入 | 求解 | 自动操作 | 连续运行 |
 | --- | --- | --- | --- | --- |
-| SHENZHEN I/O | 自动识别游戏窗口 | C++ 分层 A* + 可选 CUDA 混合加速 + Lean 4 认证剪枝 | 自动回放并验证 | 支持无尽模式或指定局数，可整天挂着 |
-| Hexologic | 读取一张截图 | cvxpy 整数规划 | 不操作游戏 | 单张截图，跑完即止 |
+| SHENZHEN I/O | 自动识别游戏窗口 | C++ 分层 A* + 可选 CUDA 混合加速 + Lean 4 认证剪枝 | 自动回放并验证 | 支持无尽模式或指定局数，可用 F9 启停 |
+| Hexologic | 读取一张截图 | CVXPY 整数规划 | 不操作游戏 | 单张截图，跑完即止 |
 | 扫雷 | 截图识别或读内存 | 规则 + 概率，或直接读雷位 | 后台自动点击 | CV 版可 `--games N` 连打（默认 1 局），内存版单局；没有无尽模式 |
-| Tametsi | 关卡文件与窗口截图 | 不动点传播 + HiGHS 精确推理 | 单步或 F9 自动启停 | 主线按编号推进，额外关完成当前局后停止 |
-
-深圳 IO 从识别、计算到操作全部承包；Hexologic 停在给出答案，不碰游戏；扫雷全程自动，但目前只支持固定局数。
+| Tametsi | 关卡文件与窗口截图 | 不动点传播 + HiGHS 精确推理 | 单步或 F9 自动启停 | 主线第 100 关后进入额外关，按行推进至第 60 关 |
 
 ## 想自己跑一下
 
-各子项目互相独立，可以单独安装和运行，完整步骤在各自的 README 里。
+前三个项目在各自的子目录中运行。Tametsi 的命令在仓库根目录运行。请先按各项目说明安装依赖。
 
 - **SHENZHEN I/O**：先按 [README](shenzhenIO/README.md) 构建 DLL，再运行 `python gui.py`。
 - **Hexologic**：`python hexologic.py games/h81.png`，识别、求解、渲染一条命令完成。
@@ -102,8 +97,8 @@ MrGGameSolvers/
 
 | 项目 | 平台 | 主要依赖 |
 | --- | --- | --- |
-| ShenzhenIO | Windows | Python 3.12、CMake 3.21+、C++17、PySide6、OpenCV、mss、pywin32（可选 CUDA 12.8 混合加速与 Lean 4.36.0 形式化验证） |
-| Hexologic | 跨平台 | Python 3.12、numpy、opencv-python、pillow、cvxpy（推荐 highspy） |
+| SHENZHEN I/O | Windows | Python 3.12、CMake 3.21+、C++17、PySide6、OpenCV、mss、pywin32（可选 CUDA 12.8 混合加速与 Lean 4.36.0 形式化验证） |
+| Hexologic | 跨平台 | Python 3.12、numpy、opencv-python、pillow、CVXPY（推荐 highspy） |
 | 扫雷 | Windows | Python 3、numpy；补丁脚本需要 capstone、pefile |
 | Tametsi | Windows | Python 3.10+、NumPy、SciPy、Pillow、mss、PySide6，本机安装 Tametsi |
 

@@ -1,0 +1,139 @@
+\section{Elimination and propagation}
+Maintain disjoint sets $Z$ and $B$ of known zeros and ones, initially
+$O$ and $M$. Substitution turns each row into
+\begin{equation}
+ T_j=S_j\setminus(Z\cup B),\qquad r_j=b_j-|S_j\cap B|.
+ \label{eq:res}
+\end{equation}
+A residual count outside $[0,|T_j|]$ is impossible.
+Identical residual scopes must agree in count and can then be
+merged. An empty row with count zero can be discarded.
+Two endpoint rules suffice for the propagation loop:
+\begin{align}
+ r_j=0 &\ \Longrightarrow\ T_j\subseteq Z,\\
+ r_j=|T_j| &\ \Longrightarrow\ T_j\subseteq B.
+\end{align}
+All assignments from a pass are combined, checked for conflicts
+and substituted before the next pass. For instance, $p+q=0$
+and $q+r=1$ first give $p=q=0$, then $r=1$.
+
+\begin{lemma}
+Each successful pass preserves exactly the possible completions
+after extension by its fixed values. Propagation reaches a fixed
+point after at most $|U|$ productive passes.
+\end{lemma}
+\begin{proof}
+Equation~\eqref{eq:res} subtracts exactly the terms fixed to one.
+A sum of binary values attains its minimum or maximum only when
+every term attains that endpoint. The assigned values therefore
+hold in all completions, and substituting them is reversible by
+extension. Each productive pass fixes at least one new variable.
+\end{proof}
+
+Let $K=\bigcup_j T_j$ after propagation, $k=|K|$, and let $L$
+contain the unresolved tiles outside $K$. On $K$ the solver builds
+the sparse matrix $A_{ji}=\ones[i\in T_j]$ and solves
+\begin{equation}
+ \mathcal{Y}=\{y\in\BB^K:Ay=r\}. \label{eq:model}
+\end{equation}
+After fixing $Z,B$, the solution space factors as
+$\mathcal{Y}\times\BB^L$. Every free coordinate in $L$ can change
+independently. A global count, when present, usually brings even
+distant tiles into $K$. Two visually disconnected regions can
+exchange mines through that row.
+
+\subsection{From a screenshot to the proof for tile 19}
+For Solomon's Knot (Fig.~\ref{fig:opening}), we verified that all
+1,040 entries in the adjacency lists are reciprocal. Thus 156 tiles
+form 520 undirected edges. The four color scopes have sizes
+34, 18, 34 and 18. The opening has 52 open tiles and 104 unknowns.
+In Fig.~\ref{fig:middle}, 90 tiles are open and 17 flags are confirmed,
+leaving 49 unknowns. The first color has five flags and eight
+remaining mines, recovering its opening count of 13.
+
+Consider the action selected in Fig.~\ref{fig:software}. Tile 35
+displays a three. Its stored list is
+\[
+ N_{35}=\{19,20,21,34,36,49,50,51\}.
+\]
+Tiles 20, 21, 50 and 51 are open. Its residual equation is
+\[
+ x_{19}+x_{34}+x_{36}+x_{49}=3.
+\]
+In pass one, clues 21 and 22 both reduce to
+$x_{36}+x_{37}=2$. In pass two, clue 51 establishes $x_{66}=0$.
+In pass three, clue 50 gives $x_{34}+x_{49}=2$. Hence in pass
+four, clue 35 has residual count $3-1-2=0$ and forces
+$x_{19}=0$. No hidden digit or geometric distance enters this proof.
+
+Across the board, propagation fixes 22 of the 49 unknowns.
+The remaining 27 enter the integer model. Nine more are fixed,
+yielding ten reveals and 21 flags in the preview. The other 18
+tiles stay unresolved.
+
+\section{Proving many coordinates together}
+\subsection{A linear test for disagreement}
+Obtain $z\in\mathcal{Y}$ by minimizing zero. If this fails by
+infeasibility, discard even the propagation batch. For a set
+$D\subseteq K$ of still unclassified coordinates, define
+\begin{equation}
+ c_i=\begin{cases}2z_i-1&i\in D,\\0&i\notin D.\end{cases}
+\end{equation}
+Since $c_i(z_i-y_i)$ is one exactly at a disagreement in $D$,
+\begin{equation}
+ c^\top z-c^\top y=\sum_{i\in D}|z_i-y_i|. \label{eq:distance}
+\end{equation}
+Thus the following integer program searches for a witness that
+differs from $z$ on as many remaining coordinates as possible:
+\begin{equation}
+ \min_{y\in\mathcal{Y}} c^\top y
+ \quad\text{subject to}\quad c^\top y\le c^\top z-1.
+ \label{eq:alternative}
+\end{equation}
+The extra inequality excludes a zero-distance optimum. Its
+infeasibility gives a single stopping test for all of $D$.
+
+\begin{figure}[!t]
+\centering
+\input{figures/backbone}
+\caption{One observation after propagation. Filled squares are
+mines in the indicated layout. A colored outline marks a coordinate
+that differs from the baseline for the first time. Only $c,d$
+survive the two witnesses.}
+\label{fig:backbone}
+\end{figure}
+
+\subsection{The elimination loop}
+Initialize $D=K$. While $D$ is nonempty, solve
+\eqref{eq:alternative}. On success replace
+$D$ by $\{i\in D:y_i=z_i\}$ and rebuild $c$.
+On infeasibility return $D$. A removed coordinate still participates
+in $Ay=r$ and can change again. Freezing it at its witness value
+could hide a later disagreement.
+
+\begin{theorem}[Single-observation completeness]
+For consistent input and correct, conclusive integer solves, the
+default strategy returns exactly the initially unknown coordinates
+whose domains in \eqref{eq:family} are singletons.
+\end{theorem}
+\begin{proof}
+Propagation fixes only singleton domains by the lemma. Every
+coordinate removed from $D$ has both values witnessed by $z$
+and an alternative. Both extend to full layouts by the factorization
+above. If any remaining coordinate could change, that layout would
+satisfy the cut in \eqref{eq:alternative} by \eqref{eq:distance}.
+Infeasibility therefore proves every surviving coordinate fixed.
+If $D$ empties, all model coordinates have witnesses. Free tiles
+have both values whenever the model is feasible. These cases
+exhaust $U$.
+\end{proof}
+
+\subsection{A trace that can be checked by hand}
+Use the two propagation rows above and the four remaining rows
+in Fig.~\ref{fig:backbone}. Subtracting the first two of those rows
+gives $c=0$, hence $d=1$. Neither follows from an endpoint rule.
+There are two choices for $(a,b)$ and three for $(e,f,g)$, giving
+six layouts. The first witness eliminates four coordinates, the
+second eliminates $g$, and the final cut is infeasible. Including
+the baseline, four calls establish three safe tiles $p,q,c$ and two
+mines $r,d$ on the ten-tile instance.
